@@ -7,6 +7,16 @@
 
 ---
 
+## 界面展示
+
+| mpvex 播放内核（HW+ / Anime4K / 精细倍速） | 字幕轨保留原名 + 远程同目录字幕直选 |
+| :---: | :---: |
+| ![mpvex 播放界面](docs/screenshots/player-mpvex.jpg) | ![字幕直选与原名展示](docs/screenshots/subtitle-picker.jpg) |
+| **同目录字幕智能匹配与优先级开关** | **WebDAV 扫描精细化过滤控制** |
+| ![字幕匹配设置](docs/screenshots/subtitle-settings.jpg) | ![WebDAV 扫描规则设置](docs/screenshots/webdav-rules.jpg) |
+
+---
+
 ## 核心特点
 
 ### 1. 番剧库管理 × 专业播放器合二为一
