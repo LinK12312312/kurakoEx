@@ -1,0 +1,41 @@
+# Build outputs & tool caches
+**/build/
+**/target/
+**/.gradle/
+**/.dart_tool/
+**/.cxx/
+**/.kotlin/
+**/.idea/
+**/.pub/
+**/.pub-cache/
+**/ephemeral/
+**/.externalNativeBuild/
+**/captures/
+**/coverage/
+
+# Local environment & signing secrets
+**/local.properties
+**/key.properties
+**/*.jks
+**/*.keystore
+**/*.p12
+**/*.pem
+**/gradle-daemon-jvm.properties
+
+# Compiled packages & native libraries
+**/*.apk
+**/*.aab
+**/*.so
+**/*.dll
+**/*.dylib
+**/*.exe
+
+# IDE & OS metadata
+**/*.iml
+**/*.ipr
+**/*.iws
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+Kurako/.flutter-plugins-dependencies
