@@ -41,6 +41,26 @@ class CoverRepository {
   DateTime? _lastTrim;
   final _warmQueue = <String>{};
   int _warmWorkers = 0;
+  static const int _maxConcurrentDownloads = 6;
+  int _activeDownloads = 0;
+  final _downloadWaiters = <Completer<void>>[];
+
+  Future<T> _withDownloadSlot<T>(Future<T> Function() action) async {
+    if (_activeDownloads >= _maxConcurrentDownloads) {
+      final waiter = Completer<void>();
+      _downloadWaiters.add(waiter);
+      await waiter.future;
+    }
+    _activeDownloads++;
+    try {
+      return await action();
+    } finally {
+      _activeDownloads--;
+      if (_downloadWaiters.isNotEmpty) {
+        _downloadWaiters.removeAt(0).complete();
+      }
+    }
+  }
 
   void warmLibrary(Iterable<String?> urls, BangumiMirrorService service) {
     _warmQueue.addAll(
@@ -75,8 +95,8 @@ class CoverRepository {
     Future<void> Function(Uint8List)? validate,
     Future<Uint8List?> Function(String)? legacyLookup,
     this.onPersistenceFailure,
-    this.memoryBudget = 24 * 1024 * 1024,
-    this.diskBudget = 256 * 1024 * 1024,
+    this.memoryBudget = 128 * 1024 * 1024,
+    this.diskBudget = 512 * 1024 * 1024,
   }) : directory = directory ?? _defaultDirectory,
        fetch = fetch ?? _download,
        validate = validate ?? _validateImage,
@@ -156,7 +176,7 @@ class CoverRepository {
         return old;
       } catch (_) {}
     }
-    final bytes = await fetch(uri, headers);
+    final bytes = await _withDownloadSlot(() => fetch(uri, headers));
     if (bytes.isEmpty || bytes.length > 8 * 1024 * 1024) {
       throw const CoverLoadException();
     }
@@ -220,7 +240,14 @@ class CoverRepository {
   }
 
   static Future<void> _validateImage(Uint8List bytes) async {
-    final codec = await ui.instantiateImageCodec(bytes, targetWidth: 1);
+    // Specify both dimensions so wide landscape covers (e.g. 16:9 PV/CM
+    // thumbnails like 800x450) never round down to a 0px height on Android's
+    // ImageDecoder when scaling by targetWidth alone.
+    final codec = await ui.instantiateImageCodec(
+      bytes,
+      targetWidth: 16,
+      targetHeight: 16,
+    );
     try {
       final frame = await codec.getNextFrame();
       frame.image.dispose();
@@ -258,6 +285,16 @@ class CoverRepository {
     return null;
   }
 
+  static Uri? _resizedFallbackUri(Uri uri) {
+    if (uri.path.startsWith('/pic/cover/l/')) {
+      return uri.replace(path: '/r/800${uri.path}');
+    }
+    if (uri.path.startsWith('/r/800/pic/cover/l/')) {
+      return uri.replace(path: '/r/400${uri.path.substring(6)}');
+    }
+    return null;
+  }
+
   static Future<Uint8List> _download(
     Uri uri,
     Map<String, String> headers,
@@ -270,6 +307,50 @@ class CoverRepository {
         uri.userInfo.isNotEmpty) {
       throw const CoverLoadException();
     }
+    final candidates = <Uri>[uri];
+    final fallback = _resizedFallbackUri(uri);
+    if (fallback != null && fallback != uri) {
+      candidates.add(fallback);
+    }
+
+    Object? lastError;
+    for (final candidate in candidates) {
+      const delays = [
+        Duration.zero,
+        Duration(milliseconds: 300),
+        Duration(milliseconds: 800),
+      ];
+      for (final delay in delays) {
+        if (delay > Duration.zero) {
+          await Future<void>.delayed(delay);
+        }
+        try {
+          return await _downloadOnce(candidate, headers, mirrorHost);
+        } on _RetryableCoverException catch (e) {
+          lastError = e;
+        } on TimeoutException catch (e) {
+          lastError = e;
+        } on SocketException catch (e) {
+          lastError = e;
+        } on HttpException catch (e) {
+          lastError = e;
+        } on HandshakeException catch (e) {
+          lastError = e;
+        } on CoverLoadException catch (e) {
+          lastError = e;
+          break; // Non-retryable for this URL; try fallback candidate if any.
+        }
+      }
+    }
+    if (lastError is CoverLoadException) throw lastError;
+    throw const CoverLoadException();
+  }
+
+  static Future<Uint8List> _downloadOnce(
+    Uri uri,
+    Map<String, String> headers,
+    String mirrorHost,
+  ) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
     try {
@@ -295,8 +376,13 @@ class CoverRepository {
             target = next;
             continue;
           }
+          if ({429, 500, 502, 503, 504}.contains(response.statusCode)) {
+            await response.drain<void>();
+            throw const _RetryableCoverException();
+          }
           if (response.statusCode != HttpStatus.ok ||
               response.headers.contentType?.primaryType != 'image') {
+            await response.drain<void>();
             throw const CoverLoadException();
           }
           final result = BytesBuilder(copy: false);
@@ -306,7 +392,11 @@ class CoverRepository {
             }
             result.add(chunk);
           }
-          return result.takeBytes();
+          final bytes = result.takeBytes();
+          if (bytes.isEmpty) {
+            throw const _RetryableCoverException();
+          }
+          return bytes;
         }
         throw const CoverLoadException();
       })().timeout(const Duration(seconds: 40));
@@ -314,4 +404,8 @@ class CoverRepository {
       client.close(force: true);
     }
   }
+}
+
+class _RetryableCoverException implements Exception {
+  const _RetryableCoverException();
 }

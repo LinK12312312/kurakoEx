@@ -33,7 +33,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-        manifestPlaceholders["appLabel"] = "Kurako"
+        manifestPlaceholders["appLabel"] = "kurakoEx"
     }
 
     packaging {
@@ -67,24 +67,22 @@ android {
             // their debug key can never replace the official Release APK.
             applicationIdSuffix = ".dev"
             versionNameSuffix = "-dev"
-            manifestPlaceholders["appLabel"] = "Kurako Dev"
+            manifestPlaceholders["appLabel"] = "kurakoEx"
         }
         getByName("profile") {
             applicationIdSuffix = ".dev"
             versionNameSuffix = "-dev"
-            manifestPlaceholders["appLabel"] = "Kurako Dev"
+            manifestPlaceholders["appLabel"] = "kurakoEx"
         }
         release {
             if (hasOfficialSigning) {
                 signingConfig = signingConfigs.getByName("officialRelease")
             } else {
-                // A source checkout without the private key must not create a
-                // misleading APK with the official package id. It remains a
-                // separately installable development build instead.
+                // Coexists safely with upstream Kurako under com.tesget.kurako.dev
+                // while displaying the kurakoEx launcher name and release version.
                 signingConfig = signingConfigs.getByName("debug")
                 applicationIdSuffix = ".dev"
-                versionNameSuffix = "-dev"
-                manifestPlaceholders["appLabel"] = "Kurako Dev"
+                manifestPlaceholders["appLabel"] = "kurakoEx"
             }
         }
     }

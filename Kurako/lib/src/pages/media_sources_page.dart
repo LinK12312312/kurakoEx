@@ -77,21 +77,19 @@ class _WebDavScanRulesCardState extends ConsumerState<WebDavScanRulesCard> {
     _syncControllers(rules);
 
     return SettingsGroupCard(
-      title: 'WebDAV 扫描精细化规则',
+      title: 'WebDAV 扫描规则',
       children: [
         SwitchListTile(
           secondary: const Icon(Icons.visibility_off_outlined),
-          title: const Text('跳过隐藏文件夹（以 . 开头）'),
-          subtitle: const Text('跳过 .Trash、.@__thumb、.git 等隐藏目录，不发起扫描请求'),
+          title: const Text('跳过隐藏文件夹'),
+          subtitle: const Text('忽略 .Trash、.@__thumb 等点开头目录'),
           value: rules.skipDotDirs,
           onChanged: (v) => notifier.update(rules.copyWith(skipDotDirs: v)),
         ),
         SwitchListTile(
           secondary: const Icon(Icons.cleaning_services_outlined),
-          title: const Text('跳过 NAS 与系统回收站目录'),
-          subtitle: const Text(
-            '自动忽略 @eaDir、#recycle、\$RECYCLE.BIN、System Volume Information、__MACOSX 等目录',
-          ),
+          title: const Text('跳过系统与回收站目录'),
+          subtitle: const Text('忽略 @eaDir、#recycle、__MACOSX 等目录'),
           value: rules.skipSystemDirs,
           onChanged: (v) => notifier.update(rules.copyWith(skipSystemDirs: v)),
         ),
@@ -100,10 +98,8 @@ class _WebDavScanRulesCardState extends ConsumerState<WebDavScanRulesCard> {
           children: [
             SwitchListTile(
               secondary: const Icon(Icons.data_usage_outlined),
-              title: const Text('过滤小体积视频文件'),
-              subtitle: const Text(
-                '仅作用于视频文件入库判断，绝不影响同目录外挂字幕加载与读取',
-              ),
+              title: const Text('过滤小体积视频'),
+              subtitle: const Text('仅过滤视频文件，不影响外挂字幕加载'),
               value: rules.minVideoSizeEnabled,
               onChanged: (v) =>
                   notifier.update(rules.copyWith(minVideoSizeEnabled: v)),
@@ -176,9 +172,7 @@ class _WebDavScanRulesCardState extends ConsumerState<WebDavScanRulesCard> {
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('跳过未返回大小的文件'),
-                      subtitle: const Text(
-                        '部分虚拟网盘会返回 0 字节；关闭时 0 字节文件会保留，开启则一并跳过',
-                      ),
+                      subtitle: const Text('部分网盘会返回 0 字节，开启后一并跳过'),
                       value: rules.skipUnknownSize,
                       onChanged: (v) =>
                           notifier.update(rules.copyWith(skipUnknownSize: v)),
@@ -193,10 +187,8 @@ class _WebDavScanRulesCardState extends ConsumerState<WebDavScanRulesCard> {
           children: [
             SwitchListTile(
               secondary: const Icon(Icons.video_file_outlined),
-              title: const Text('自定义只扫描的视频格式'),
-              subtitle: const Text(
-                '扫描阶段本就只收录视频（图片/压缩包/字幕不会进入番剧库）；开启后可进一步限定后缀',
-              ),
+              title: const Text('限定扫描的视频格式'),
+              subtitle: const Text('仅按勾选的扩展名收录视频'),
               value: rules.customVideoExtsEnabled,
               onChanged: (v) =>
                   notifier.update(rules.copyWith(customVideoExtsEnabled: v)),

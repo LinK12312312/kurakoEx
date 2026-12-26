@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart' show SynchronousFuture, mapEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../state/providers.dart';
@@ -23,7 +24,10 @@ bool coverLoadNeedsFade({
 class CoverImage extends ConsumerWidget {
   final String? url;
   final BoxFit fit;
+  final AlignmentGeometry alignment;
   final int? cacheWidth;
+  final FilterQuality filterQuality;
+  final double? preBlurSigma;
   final bool fadeIn;
   final bool waitForRouteTransition;
 
@@ -31,7 +35,10 @@ class CoverImage extends ConsumerWidget {
     super.key,
     required this.url,
     this.fit = BoxFit.cover,
+    this.alignment = Alignment.center,
     this.cacheWidth,
+    this.filterQuality = FilterQuality.medium,
+    this.preBlurSigma,
     this.fadeIn = false,
     this.waitForRouteTransition = false,
   });
@@ -43,10 +50,28 @@ class CoverImage extends ConsumerWidget {
       return _fallback(context, Icons.image_not_supported_outlined);
     }
     if (!raw.startsWith('http')) {
+      final sigma = preBlurSigma;
+      if (sigma != null && sigma > 0) {
+        return Image(
+          image: _PreBlurredFileImage(
+            raw,
+            cacheWidth: cacheWidth,
+            sigma: sigma,
+          ),
+          fit: fit,
+          alignment: alignment,
+          filterQuality: filterQuality,
+          gaplessPlayback: true,
+          errorBuilder: (context, _, _) =>
+              _fallback(context, Icons.broken_image_outlined),
+        );
+      }
       return Image.file(
         File(raw),
         fit: fit,
+        alignment: alignment,
         cacheWidth: cacheWidth,
+        filterQuality: filterQuality,
         gaplessPlayback: true,
         errorBuilder: (context, _, _) =>
             _fallback(context, Icons.broken_image_outlined),
@@ -65,7 +90,10 @@ class CoverImage extends ConsumerWidget {
       url: selected,
       headers: service.headersForCover(selected),
       fit: fit,
+      alignment: alignment,
       cacheWidth: cacheWidth,
+      filterQuality: filterQuality,
+      preBlurSigma: preBlurSigma,
       fadeIn: fadeIn,
       waitForRouteTransition: waitForRouteTransition,
     );
@@ -82,7 +110,10 @@ class _RepositoryCover extends StatefulWidget {
   final String url;
   final Map<String, String> headers;
   final BoxFit fit;
+  final AlignmentGeometry alignment;
   final int? cacheWidth;
+  final FilterQuality filterQuality;
+  final double? preBlurSigma;
   final bool fadeIn;
   final bool waitForRouteTransition;
   const _RepositoryCover({
@@ -91,7 +122,10 @@ class _RepositoryCover extends StatefulWidget {
     required this.url,
     required this.headers,
     required this.fit,
+    required this.alignment,
     required this.cacheWidth,
+    required this.filterQuality,
+    required this.preBlurSigma,
     required this.fadeIn,
     required this.waitForRouteTransition,
   });
@@ -246,33 +280,177 @@ class _RepositoryCoverState extends State<_RepositoryCover> {
               color: Theme.of(context).colorScheme.surfaceContainerHighest,
             );
     }
-    return Image.memory(
-      bytes,
+    final sigma = widget.preBlurSigma;
+    final ImageProvider provider = (sigma != null && sigma > 0)
+        ? _PreBlurredMemoryImage(
+            bytes,
+            cacheWidth: widget.cacheWidth,
+            sigma: sigma,
+          )
+        : ResizeImage.resizeIfNeeded(
+            widget.cacheWidth,
+            null,
+            MemoryImage(bytes),
+          );
+    return Image(
+      image: provider,
       fit: widget.fit,
-      cacheWidth: widget.cacheWidth,
+      alignment: widget.alignment,
+      filterQuality: widget.filterQuality,
       gaplessPlayback: true,
-      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-        // Bytes already in memory still go through an asynchronous decode when
-        // the resized image is not in Flutter's ImageCache. Hold the image
-        // transparent until the first decoded frame exists, then fade it in;
-        // a synchronously available frame is painted at once.
-        final decoded = frame != null || wasSynchronouslyLoaded;
-        if (frame != null && !wasSynchronouslyLoaded && widget.fadeIn) {
-          _holdForRouteIfAnimating();
-        }
-        return AnimatedOpacity(
-          opacity: widget.fadeIn && (!_revealed || !decoded || _heldByRoute)
-              ? 0
-              : 1,
-          // The detail backdrop is a dim, blurred image, so a short
-          // ease-out reads as a pop. A longer, even ramp is visible.
-          duration: const Duration(milliseconds: 450),
-          curve: Curves.easeInOutCubic,
-          child: child,
-        );
-      },
+      frameBuilder: !widget.fadeIn
+          ? null
+          : (context, child, frame, wasSynchronouslyLoaded) {
+              // Bytes already in memory still go through an asynchronous decode when
+              // the resized image is not in Flutter's ImageCache. Hold the image
+              // transparent until the first decoded frame exists, then fade it in;
+              // a synchronously available frame is painted at once.
+              final decoded = frame != null || wasSynchronouslyLoaded;
+              if (frame != null && !wasSynchronouslyLoaded && widget.fadeIn) {
+                _holdForRouteIfAnimating();
+              }
+              return AnimatedOpacity(
+                opacity: widget.fadeIn && (!_revealed || !decoded || _heldByRoute)
+                    ? 0
+                    : 1,
+                // The detail backdrop is a dim, blurred image, so a short
+                // ease-out reads as a pop. A longer, even ramp is visible.
+                duration: const Duration(milliseconds: 450),
+                curve: Curves.easeInOutCubic,
+                child: child,
+              );
+            },
       errorBuilder: (context, _, _) =>
           _fallback(context, Icons.broken_image_outlined),
     );
   }
+}
+
+/// Decodes [bytes] once at [targetWidth] and bakes a Gaussian blur directly
+/// into an offscreen [ui.Image] so Flutter's [ImageCache] serves the blurred
+/// result with zero per-frame `ImageFilter.blur` or `saveLayer` overhead.
+Future<ImageInfo> _decodeAndPreBlur(
+  Uint8List bytes, {
+  required int? targetWidth,
+  required double sigma,
+}) async {
+  final codec = await ui.instantiateImageCodec(
+    bytes,
+    targetWidth: targetWidth,
+  );
+  ui.FrameInfo? frame;
+  ui.Picture? picture;
+  try {
+    frame = await codec.getNextFrame();
+    final src = frame.image;
+    final w = src.width;
+    final h = src.height;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+    );
+    final paint = Paint()
+      ..filterQuality = FilterQuality.medium
+      ..imageFilter = ui.ImageFilter.blur(
+        sigmaX: sigma,
+        sigmaY: sigma,
+        tileMode: TileMode.clamp,
+      );
+    canvas.drawImage(src, Offset.zero, paint);
+    picture = recorder.endRecording();
+    final blurred = await picture.toImage(w, h);
+    return ImageInfo(image: blurred, scale: 1.0);
+  } finally {
+    picture?.dispose();
+    frame?.image.dispose();
+    codec.dispose();
+  }
+}
+
+class _PreBlurredMemoryImage extends ImageProvider<_PreBlurredMemoryImage> {
+  const _PreBlurredMemoryImage(
+    this.bytes, {
+    required this.cacheWidth,
+    required this.sigma,
+  });
+
+  final Uint8List bytes;
+  final int? cacheWidth;
+  final double sigma;
+
+  @override
+  Future<_PreBlurredMemoryImage> obtainKey(ImageConfiguration configuration) {
+    return SynchronousFuture<_PreBlurredMemoryImage>(this);
+  }
+
+  @override
+  ImageStreamCompleter loadImage(
+    _PreBlurredMemoryImage key,
+    ImageDecoderCallback decode,
+  ) {
+    return OneFrameImageStreamCompleter(
+      _decodeAndPreBlur(
+        key.bytes,
+        targetWidth: key.cacheWidth,
+        sigma: key.sigma,
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is _PreBlurredMemoryImage &&
+            other.bytes == bytes &&
+            other.cacheWidth == cacheWidth &&
+            other.sigma == sigma;
+  }
+
+  @override
+  int get hashCode => Object.hash(bytes, cacheWidth, sigma);
+}
+
+class _PreBlurredFileImage extends ImageProvider<_PreBlurredFileImage> {
+  const _PreBlurredFileImage(
+    this.path, {
+    required this.cacheWidth,
+    required this.sigma,
+  });
+
+  final String path;
+  final int? cacheWidth;
+  final double sigma;
+
+  @override
+  Future<_PreBlurredFileImage> obtainKey(ImageConfiguration configuration) {
+    return SynchronousFuture<_PreBlurredFileImage>(this);
+  }
+
+  @override
+  ImageStreamCompleter loadImage(
+    _PreBlurredFileImage key,
+    ImageDecoderCallback decode,
+  ) {
+    return OneFrameImageStreamCompleter(() async {
+      final bytes = await File(key.path).readAsBytes();
+      return _decodeAndPreBlur(
+        bytes,
+        targetWidth: key.cacheWidth,
+        sigma: key.sigma,
+      );
+    }());
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is _PreBlurredFileImage &&
+            other.path == path &&
+            other.cacheWidth == cacheWidth &&
+            other.sigma == sigma;
+  }
+
+  @override
+  int get hashCode => Object.hash(path, cacheWidth, sigma);
 }

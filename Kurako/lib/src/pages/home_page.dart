@@ -4,9 +4,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../rust/api.dart' as rust;
 import '../state/providers.dart';
 import '../state/home_preferences.dart';
-import 'watching_home_page.dart';
+import 'ani_rss_page.dart';
+import 'bangumi_discovery_home_page.dart';
 import '../ui/navigation.dart';
 import '../ui/page_switch_transition.dart';
+import '../widgets/mikan_icon.dart';
 import '../widgets/window_caption.dart';
 import '../widgets/compact_navigation_scaffold.dart';
 import 'collection_page.dart';
@@ -29,6 +31,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   bool _startupApplied = false;
   bool _navigationExpanded = false;
   final _bodyKey = GlobalKey();
+  final _discoveryHomeKey = GlobalKey<BangumiDiscoveryHomePageState>();
 
   @override
   void initState() {
@@ -59,11 +62,12 @@ class _HomePageState extends ConsumerState<HomePage> {
     }
   }
 
-  static const _destinations = [
-    (Icons.video_library_outlined, Icons.video_library, '番剧库'),
-    (Icons.bookmark_outline, Icons.bookmark, '追番'),
-    (Icons.settings_outlined, Icons.settings, '设置'),
-    (Icons.home_outlined, Icons.home_rounded, '首页'),
+  static const _destinations = <(IconData?, IconData?, String, bool)>[
+    (Icons.video_library_outlined, Icons.video_library, '番剧库', false),
+    (Icons.bookmark_outline, Icons.bookmark, '追番', false),
+    (Icons.settings_outlined, Icons.settings, '设置', false),
+    (Icons.home_outlined, Icons.home_rounded, '首页', false),
+    (null, null, 'Ani-RSS', true),
   ];
 
   /// Index into [_destinations] of the page the user chose to start on. With
@@ -85,7 +89,7 @@ class _HomePageState extends ConsumerState<HomePage> {
       _index = startIndex;
     }
     if (!preferences.enabled && _index == 3) _index = 0;
-    final visible = [if (preferences.enabled) 3, 0, 1, 2];
+    final visible = [if (preferences.enabled) 3, 4, 0, 1, 2];
     final selected = visible.indexOf(_index);
     void goTo(int index) => setState(() {
       _startupApplied = true;
@@ -113,12 +117,21 @@ class _HomePageState extends ConsumerState<HomePage> {
     final bottomContentGap = tabletLandscape ? 4.0 : 20.0;
     // Android's back gesture and button: away from the start page they return
     // to it first, and only from there do they leave the app.
+    final homeConsumesBack =
+        platform == TargetPlatform.android &&
+        _index == 3 &&
+        (_discoveryHomeKey.currentState?.canConsumeBack ?? false);
     final backToStart =
         platform == TargetPlatform.android && _index != startIndex;
     Widget guardBack(Widget child) => PopScope(
-      canPop: !backToStart,
+      canPop: !backToStart && !homeConsumesBack,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) goTo(startIndex);
+        if (didPop) return;
+        if (_index == 3 &&
+            (_discoveryHomeKey.currentState?.handleBack() ?? false)) {
+          return;
+        }
+        if (backToStart) goTo(startIndex);
       },
       child: child,
     );
@@ -151,8 +164,20 @@ class _HomePageState extends ConsumerState<HomePage> {
             child: HeroMode(
               enabled: _index == 3,
               child: preferences.enabled
-                  ? const WatchingHomePage()
+                  ? BangumiDiscoveryHomePage(
+                      key: _discoveryHomeKey,
+                      onBackStateChanged: () {
+                        if (mounted) setState(() {});
+                      },
+                    )
                   : const SizedBox.shrink(),
+            ),
+          ),
+          TickerMode(
+            enabled: _index == 4,
+            child: HeroMode(
+              enabled: _index == 4,
+              child: AniRssPage(active: _index == 4),
             ),
           ),
         ],
@@ -238,8 +263,12 @@ class _HomePageState extends ConsumerState<HomePage> {
           destinations: [
             for (final i in visible)
               NavigationDestination(
-                icon: Icon(_destinations[i].$1),
-                selectedIcon: Icon(_destinations[i].$2),
+                icon: _destinations[i].$4
+                    ? const MikanIcon(size: 24, filled: false)
+                    : Icon(_destinations[i].$1!),
+                selectedIcon: _destinations[i].$4
+                    ? const MikanIcon(size: 24, filled: true)
+                    : Icon(_destinations[i].$2!),
                 label: _destinations[i].$3,
               ),
           ],

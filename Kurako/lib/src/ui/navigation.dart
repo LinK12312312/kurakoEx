@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../widgets/mikan_icon.dart';
 import 'spring.dart';
 
 class KurakoNavigation extends StatelessWidget {
@@ -26,15 +27,16 @@ class KurakoNavigation extends StatelessWidget {
   /// bars. Phone landscape passes smaller values: the bars already take most
   /// of the short height.
   final double topGap, bottomGap, bottomContentGap;
-  List<(IconData, IconData, String)> get items => [
-    if (showHome) (Icons.home_outlined, Icons.home_rounded, '首页'),
+  List<(IconData?, IconData?, String, bool)> get items => [
+    if (showHome) (Icons.home_outlined, Icons.home_rounded, '首页', false),
+    (null, null, 'Ani-RSS', true),
     ...destinations,
   ];
 
-  static const destinations = [
-    (Icons.video_library_outlined, Icons.video_library_rounded, '番剧库'),
-    (Icons.bookmark_outline_rounded, Icons.bookmark_rounded, '追番'),
-    (Icons.settings_outlined, Icons.settings_rounded, '设置'),
+  static const destinations = <(IconData?, IconData?, String, bool)>[
+    (Icons.video_library_outlined, Icons.video_library_rounded, '番剧库', false),
+    (Icons.bookmark_outline_rounded, Icons.bookmark_rounded, '追番', false),
+    (Icons.settings_outlined, Icons.settings_rounded, '设置', false),
   ];
 
   @override
@@ -120,6 +122,10 @@ class KurakoNavigation extends StatelessWidget {
     final selected = destinationIndex == index;
     final item = items[destinationIndex];
     final foreground = selected ? cs.onSecondaryContainer : cs.onSurfaceVariant;
+    Widget buildIcon() => item.$4
+        ? MikanIcon(size: 24, color: foreground, filled: selected)
+        : Icon(selected ? item.$2! : item.$1!, color: foreground);
+
     return Padding(
       padding: EdgeInsets.only(bottom: compact ? 4 : 8),
       // A visible label already names the destination; only icon-only items
@@ -144,21 +150,13 @@ class KurakoNavigation extends StatelessWidget {
                   return SizedBox(
                     height: compact || !showLabels ? 56 : 76 - 20 * t,
                     child: !showLabels
-                        ? Center(
-                            child: Icon(
-                              selected ? item.$2 : item.$1,
-                              color: foreground,
-                            ),
-                          )
+                        ? Center(child: buildIcon())
                         : Stack(
                             children: [
                               Positioned(
                                 left: 20,
                                 top: compact ? 4 + 12 * t : 12 + 4 * t,
-                                child: Icon(
-                                  selected ? item.$2 : item.$1,
-                                  color: foreground,
-                                ),
+                                child: buildIcon(),
                               ),
                               Positioned(
                                 left: 56 * t,

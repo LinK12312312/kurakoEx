@@ -221,6 +221,7 @@ class BangumiMirrorService extends ChangeNotifier {
   bool get busy => _busy;
   String? get message => _message;
   String get siteHost => Uri.parse(_siteOrigin).host;
+  String get apiOrigin => _enabled ? _apiOrigin : 'https://api.bgm.tv';
   String get apiHost => _apiHost;
   String get imageHost => _imageHost;
   Uri get apiProbeUri =>
@@ -581,6 +582,25 @@ class BangumiMirrorService extends ChangeNotifier {
     await _reset();
     await (await _prefs).remove(proofPreferenceKey);
     notifyListeners();
+  }
+
+  /// Mirror credentials are never sent to official or arbitrary hosts.
+  Map<String, String> headersForApi(String url) {
+    final uri = Uri.tryParse(url);
+    final proof = _apiProof;
+    if (!_enabled ||
+        uri?.scheme != 'https' ||
+        uri?.host != _apiHost ||
+        uri!.userInfo.isNotEmpty ||
+        uri.hasPort ||
+        proof == null ||
+        !proof.validForHosts({_apiHost})) {
+      return const {'User-Agent': 'Kurako/1.0'};
+    }
+    return {
+      'User-Agent': proof.userAgent,
+      if (proof.cookie.isNotEmpty) 'Cookie': proof.cookie,
+    };
   }
 
   /// Mirror credentials are never sent to official or arbitrary image hosts.

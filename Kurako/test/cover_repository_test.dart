@@ -178,4 +178,26 @@ void main() {
       },
     );
   }
+
+  test('limits concurrent downloads to avoid CDN rate limiting', () async {
+    var active = 0;
+    var maxActive = 0;
+    final repository = CoverRepository(
+      directory: () async => directory,
+      validate: (_) async {},
+      fetch: (_, _) async {
+        active++;
+        if (active > maxActive) maxActive = active;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        active--;
+        return png;
+      },
+    );
+    await Future.wait([
+      for (var i = 0; i < 15; i++)
+        repository.load('https://lain.bgm.tv/pic/cover/l/$i.jpg', {}),
+    ]);
+    expect(maxActive, lessThanOrEqualTo(6));
+    expect(maxActive, greaterThanOrEqualTo(2));
+  });
 }

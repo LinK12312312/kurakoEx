@@ -16,6 +16,7 @@ import '../ui/shapes.dart';
 import '../widgets/settings_scaffold.dart';
 import 'about_page.dart';
 import 'downloads_page.dart';
+import 'magnet_offline_settings_page.dart';
 import 'media_sources_page.dart';
 import 'maintenance_page.dart';
 import 'preferences_page.dart';
@@ -150,7 +151,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               SettingsNavCard(
                 icon: Icons.history_rounded,
                 title: '观看历史',
-                subtitle: '最近播放的单集',
+                subtitle: '最近播放的番剧与进度',
                 tone: NavCardTone.primary,
                 onTap: () => open(const WatchHistoryPage()),
               ),
@@ -158,33 +159,33 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 key: const ValueKey('settings-downloads'),
                 icon: Icons.download_outlined,
                 title: '下载管理',
-                subtitle: '离线视频与下载任务',
+                subtitle: '本地缓存与离线队列',
                 tone: NavCardTone.tertiary,
                 onTap: () => open(const DownloadsPage()),
               ),
               SettingsNavCard(
-                icon: Icons.build_outlined,
-                title: '维护',
-                subtitle: '清理、备份与屏蔽管理',
-                tone: NavCardTone.neutral,
+                icon: Icons.bolt_rounded,
+                title: '磁力与离线入库',
+                subtitle: '离线通道、整理与命名规则',
+                tone: NavCardTone.primary,
                 onTap: () => open(
                   MediaQuery.sizeOf(context).width >= 840
                       ? const PreferencesPage(
-                          initialIndex: PreferencesPage.kTabMaintenance,
+                          initialIndex: PreferencesPage.kTabMagnetConnection,
                         )
-                      : const MaintenancePage(),
+                      : const MagnetOfflineSettingsPage(),
                 ),
               ),
               SettingsNavCard(
                 icon: Icons.tune_rounded,
                 title: '偏好设置',
-                subtitle: '播放与外观',
+                subtitle: '播放、字幕与界面外观',
                 onTap: () => open(const PreferencesPage()),
               ),
               SettingsNavCard(
                 icon: Icons.folder_outlined,
                 title: '媒体来源',
-                subtitle: '本地、SMB 与 WebDAV',
+                subtitle: '本地、SMB 与 WebDAV 目录',
                 tone: NavCardTone.tertiary,
                 onTap: () => open(
                   MediaQuery.sizeOf(context).width >= 840
@@ -195,9 +196,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
               ),
               SettingsNavCard(
+                icon: Icons.build_outlined,
+                title: '维护',
+                subtitle: '清理缓存、备份与屏蔽',
+                tone: NavCardTone.neutral,
+                onTap: () => open(
+                  MediaQuery.sizeOf(context).width >= 840
+                      ? const PreferencesPage(
+                          initialIndex: PreferencesPage.kTabMaintenance,
+                        )
+                      : const MaintenancePage(),
+                ),
+              ),
+              SettingsNavCard(
                 icon: Icons.info_outline_rounded,
                 title: '关于 Kurako',
-                subtitle: '版本与开源许可',
+                subtitle: '版本信息与开源许可',
                 tone: NavCardTone.neutral,
                 onTap: () => open(const AboutPage()),
               ),

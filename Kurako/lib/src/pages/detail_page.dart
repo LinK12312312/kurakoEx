@@ -19,10 +19,13 @@ import '../ui/menu_item.dart';
 import '../services/external_player.dart';
 import '../services/mpvex_player_bridge.dart';
 import '../services/scan_coordinator.dart';
+import '../services/bangumi_discovery_service.dart';
 import '../services/bangumi_mirror.dart';
 import '../widgets/cover_header.dart';
 import '../widgets/match_correction_dialog.dart';
+import '../widgets/subject_detail_tabs.dart';
 import '../widgets/window_caption.dart';
+import 'bangumi_search_page.dart';
 import 'blacklist_page.dart';
 import 'online_subtitle_page.dart';
 import 'player_page.dart';
@@ -44,12 +47,20 @@ class DetailPage extends ConsumerStatefulWidget {
   ConsumerState<DetailPage> createState() => _DetailPageState();
 }
 
-class _DetailPageState extends ConsumerState<DetailPage> {
+class _DetailPageState extends ConsumerState<DetailPage>
+    with SingleTickerProviderStateMixin {
   /// Anime whose missing episode titles were already retried in this run, so
   /// reopening a page never re-hits the API for a show Bangumi has no titles for.
   static final _titleBackfillTried = <int>{};
 
   bool _refreshing = false;
+  late final TabController _tabController = TabController(
+    length: 3,
+    vsync: this,
+  );
+  int _tabRefreshGen = 0;
+  final _prefetchCancel = BangumiCancelToken();
+  int? _prefetchedBangumiId;
   final _scrollController = ScrollController();
   Anime? _animeSnapshot;
   bool _didConsumeNewFiles = false;
@@ -212,121 +223,165 @@ class _DetailPageState extends ConsumerState<DetailPage> {
             160.0,
             double.infinity,
           );
-          return CustomScrollView(
+          final overviewSlivers = <Widget>[
+            if (!coverHeaderShowsInlineRating(context))
+              SliverToBoxAdapter(child: CoverRatingSection(anime: anime)),
+            SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  CoverHeaderBody(
+                    anime: anime,
+                    onTagTap: (tag) {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => BangumiSearchPage(initialTag: tag),
+                        ),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 16),
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      adaptiveContentInset(context),
+                      0,
+                      adaptiveContentInset(context),
+                      8,
+                    ),
+                    child: KurakoSectionHeading(
+                      title: '选择剧集',
+                      count: episodesAsync.value == null
+                          ? null
+                          : '${episodesAsync.value!.length} 个文件',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            episodesAsync.when(
+              loading: () => const SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+              ),
+              error: (e, _) => SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text('剧集加载失败: $e'),
+                ),
+              ),
+              data: (episodes) {
+                _consumeNewFilesAfterFirstFrame(episodes);
+                _backfillTitlesAfterFirstFrame(anime, episodes);
+                _locateTarget(episodes);
+                return _EpisodeList(
+                  targetEpisodeId: widget.initialEpisodeId,
+                  targetKey: _targetKey,
+                  highlightTarget: _targetHighlight,
+                  episodes: episodes,
+                  onPlay: (e) => _play(context, ref, e),
+                  onPlayWith: (e, external) => _play(
+                    context,
+                    ref,
+                    e,
+                    forceExternal: external,
+                  ),
+                  onDownload: (e) => _downloadEpisode(context, e),
+                  onBlocked: () async {
+                    ref.invalidate(episodesProvider(widget.animeId));
+                    ref.invalidate(animeDetailProvider(widget.animeId));
+                    await _reloadAnimeSnapshot();
+                  },
+                  onRematched: (newAnimeId) async {
+                    // A single file was split into its own (or an
+                    // existing) entry, or detached to 未分类 — refresh
+                    // this list so it drops out, refresh the library, and
+                    // jump to the entry it now belongs to.
+                    ref.invalidate(episodesProvider(widget.animeId));
+                    ref.invalidate(animeDetailProvider(widget.animeId));
+                    ref.invalidate(animeListProvider);
+                    if (newAnimeId == widget.animeId) {
+                      await _reloadAnimeSnapshot();
+                    } else if (context.mounted) {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => DetailPage(animeId: newAnimeId),
+                        ),
+                      );
+                    }
+                  },
+                );
+              },
+            ),
+          ];
+
+          if (anime.bangumiId == null) {
+            return CustomScrollView(
+              controller: _scrollController,
+              slivers: [
+                _detailSliverAppBar(context, anime, expandedHeight),
+                SliverPadding(
+                  padding: EdgeInsets.only(
+                    left: MediaQuery.paddingOf(context).left,
+                    right: MediaQuery.paddingOf(context).right,
+                  ),
+                  sliver: SliverMainAxisGroup(slivers: overviewSlivers),
+                ),
+                const SliverToBoxAdapter(child: SizedBox(height: 96)),
+              ],
+            );
+          }
+
+          final bangumiId = anime.bangumiId!.toInt();
+          if (_prefetchedBangumiId != bangumiId) {
+            _prefetchedBangumiId = bangumiId;
+            unawaited(
+              BangumiDiscoveryService.instance.prefetchSubjectTabs(
+                bangumiId,
+                cancelToken: _prefetchCancel,
+              ),
+            );
+          }
+          return NestedScrollView(
             controller: _scrollController,
-            slivers: [
-              _detailSliverAppBar(
-                context,
-                anime,
-                expandedHeight,
-                collectionControl: anime.bangumiId == null
-                    ? null
-                    : _CollectionRow(
-                        current: anime.collection,
-                        onChanged: (v) => _setCollection(context, v),
-                        onClear: () => _clearCollection(context),
-                      ),
-              ),
-              // The pinned app bar handles its own safe area; the scrolled
-              // content keeps clear of the landscape notch / cutout side.
-              SliverPadding(
-                padding: EdgeInsets.only(
-                  left: MediaQuery.paddingOf(context).left,
-                  right: MediaQuery.paddingOf(context).right,
+            headerSliverBuilder: (context, innerBoxIsScrolled) => [
+              SliverOverlapAbsorber(
+                handle: NestedScrollView.sliverOverlapAbsorberHandleFor(
+                  context,
                 ),
-                sliver: SliverMainAxisGroup(
-                  slivers: [
-                    if (!coverHeaderShowsInlineRating(context))
-                      SliverToBoxAdapter(
-                        child: CoverRatingSection(anime: anime),
-                      ),
-                    SliverToBoxAdapter(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          CoverHeaderBody(anime: anime),
-                          const SizedBox(height: 16),
-                          Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              adaptiveContentInset(context),
-                              0,
-                              adaptiveContentInset(context),
-                              8,
-                            ),
-                            child: KurakoSectionHeading(
-                              title: '选择剧集',
-                              count: episodesAsync.value == null
-                                  ? null
-                                  : '${episodesAsync.value!.length} 个文件',
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    episodesAsync.when(
-                      loading: () => const SliverToBoxAdapter(
-                        child: Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Center(child: CircularProgressIndicator()),
-                        ),
-                      ),
-                      error: (e, _) => SliverToBoxAdapter(
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Text('剧集加载失败: $e'),
-                        ),
-                      ),
-                      data: (episodes) {
-                        _consumeNewFilesAfterFirstFrame(episodes);
-                        _backfillTitlesAfterFirstFrame(anime, episodes);
-                        _locateTarget(episodes);
-                        return SliverToBoxAdapter(
-                          child: _EpisodeList(
-                            targetEpisodeId: widget.initialEpisodeId,
-                            targetKey: _targetKey,
-                            highlightTarget: _targetHighlight,
-                            episodes: episodes,
-                            onPlay: (e) => _play(context, ref, e),
-                            onPlayWith: (e, external) =>
-                                _play(context, ref, e, forceExternal: external),
-                            onDownload: (e) => _downloadEpisode(context, e),
-                            onBlocked: () async {
-                              ref.invalidate(episodesProvider(widget.animeId));
-                              ref.invalidate(
-                                animeDetailProvider(widget.animeId),
-                              );
-                              await _reloadAnimeSnapshot();
-                            },
-                            onRematched: (newAnimeId) async {
-                              // A single file was split into its own (or an
-                              // existing) entry, or detached to 未分类 — refresh
-                              // this list so it drops out, refresh the library, and
-                              // jump to the entry it now belongs to.
-                              ref.invalidate(episodesProvider(widget.animeId));
-                              ref.invalidate(
-                                animeDetailProvider(widget.animeId),
-                              );
-                              ref.invalidate(animeListProvider);
-                              if (newAnimeId == widget.animeId) {
-                                await _reloadAnimeSnapshot();
-                              } else if (context.mounted) {
-                                Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        DetailPage(animeId: newAnimeId),
-                                  ),
-                                );
-                              }
-                            },
-                          ),
-                        );
-                      },
-                    ),
-                  ],
+                sliver: _detailSliverAppBar(
+                  context,
+                  anime,
+                  expandedHeight,
+                  collectionControl: _CollectionRow(
+                    current: anime.collection,
+                    onChanged: (v) => _setCollection(context, v),
+                    onClear: () => _clearCollection(context),
+                  ),
+                  bottom: DetailSectionTabBar(controller: _tabController),
                 ),
               ),
-              const SliverToBoxAdapter(child: SizedBox(height: 96)),
             ],
+            body: TabBarView(
+              controller: _tabController,
+              children: [
+                DetailTabScrollView(
+                  storageKey: 'library-${widget.animeId}-overview',
+                  slivers: overviewSlivers,
+                ),
+                SubjectCharactersPanel(
+                  storageKey: 'library-${widget.animeId}-characters',
+                  subjectId: bangumiId,
+                  refreshGeneration: _tabRefreshGen,
+                ),
+                SubjectRelationsPanel(
+                  storageKey: 'library-${widget.animeId}-relations',
+                  subjectId: bangumiId,
+                  refreshGeneration: _tabRefreshGen,
+                ),
+              ],
+            ),
           );
         },
       ),
@@ -338,22 +393,30 @@ class _DetailPageState extends ConsumerState<DetailPage> {
     Anime anime,
     double expandedHeight, {
     Widget? collectionControl,
+    PreferredSizeWidget? bottom,
   }) {
+    final titleTheme = Theme.of(context);
+    final titleBaseStyle =
+        titleTheme.textTheme.titleMedium ?? const TextStyle(fontSize: 16);
+    final titleBaseColor =
+        titleBaseStyle.color ?? titleTheme.colorScheme.onSurface;
     Widget title = ValueListenableBuilder<bool>(
       valueListenable: _collapsed,
-      builder: (context, collapsed, _) => AnimatedSwitcher(
-        duration: const Duration(milliseconds: 150),
-        layoutBuilder: (currentChild, previousChildren) => Stack(
-          alignment: Alignment.centerLeft,
-          children: [...previousChildren, ?currentChild],
+      builder: (context, collapsed, _) => Align(
+        alignment: Alignment.centerLeft,
+        child: AnimatedDefaultTextStyle(
+          duration: const Duration(milliseconds: 150),
+          style: titleBaseStyle.copyWith(
+            color: collapsed
+                ? titleBaseColor
+                : titleBaseColor.withValues(alpha: 0),
+          ),
+          child: _MarqueeText(
+            _titleOf(anime),
+            key: const ValueKey('detail-collapsed-title'),
+            active: collapsed,
+          ),
         ),
-        child: collapsed
-            ? _MarqueeText(
-                _titleOf(anime),
-                key: const ValueKey('detail-collapsed-title'),
-                style: Theme.of(context).textTheme.titleMedium,
-              )
-            : const SizedBox.shrink(key: ValueKey('detail-expanded-title')),
       ),
     );
     // Give the title slot a concrete full width before adding the drag
@@ -369,7 +432,8 @@ class _DetailPageState extends ConsumerState<DetailPage> {
     return SliverAppBar(
       pinned: true,
       stretch: false,
-      expandedHeight: expandedHeight,
+      expandedHeight:
+          expandedHeight + (bottom?.preferredSize.height ?? 0.0),
       automaticallyImplyLeading: false,
       scrolledUnderElevation: 0,
       backgroundColor: Theme.of(context).colorScheme.surface,
@@ -388,8 +452,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
           const WindowButtons(),
         ],
       ],
-      flexibleSpace: FlexibleSpaceBar(
-        collapseMode: CollapseMode.pin,
+      bottom: bottom,
+      flexibleSpace: DetailFlexibleSpace(
+        heroHeight: expandedHeight + MediaQuery.paddingOf(context).top,
         background: CoverHeroDetailBoundary(
           top: MediaQuery.paddingOf(context).top + kToolbarHeight,
           child: CoverHeaderHero(
@@ -495,7 +560,9 @@ class _DetailPageState extends ConsumerState<DetailPage> {
 
   @override
   void dispose() {
+    _prefetchCancel.cancel();
     _targetTimer?.cancel();
+    _tabController.dispose();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _collapsed.dispose();
@@ -520,6 +587,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
       ref.invalidate(episodesProvider(widget.animeId));
       ref.invalidate(animeListProvider);
       await _reloadAnimeSnapshot();
+      if (mounted) setState(() => _tabRefreshGen++);
       if (context.mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('元数据已刷新')));
@@ -801,7 +869,8 @@ class _FloatingToolbar extends StatelessWidget {
 class _MarqueeText extends StatefulWidget {
   final String text;
   final TextStyle? style;
-  const _MarqueeText(this.text, {super.key, this.style});
+  final bool active;
+  const _MarqueeText(this.text, {super.key, this.style, this.active = true});
 
   @override
   State<_MarqueeText> createState() => _MarqueeTextState();
@@ -815,6 +884,13 @@ class _MarqueeTextState extends State<_MarqueeText>
   bool _cycling = false;
   bool? _lastOverflowing;
   int _cycleGeneration = 0;
+  String? _cachedText;
+  TextStyle? _cachedStyle;
+  double? _cachedMaxWidth;
+  TextScaler? _cachedTextScaler;
+  TextDirection? _cachedTextDirection;
+  double _cachedOverflow = 0;
+  double _cachedHeight = 0;
 
   @override
   void initState() {
@@ -831,6 +907,12 @@ class _MarqueeTextState extends State<_MarqueeText>
     if (oldWidget.text != widget.text || oldWidget.style != widget.style) {
       _lastOverflowing = null;
       _stopCycling();
+    } else if (oldWidget.active != widget.active) {
+      if (!widget.active) {
+        _stopCycling();
+      } else if (_lastOverflowing == true) {
+        _startCycling();
+      }
     }
   }
 
@@ -896,7 +978,7 @@ class _MarqueeTextState extends State<_MarqueeText>
     _lastOverflowing = overflowing;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _lastOverflowing != overflowing) return;
-      if (overflowing) {
+      if (overflowing && widget.active) {
         _startCycling();
       } else {
         _stopCycling();
@@ -916,15 +998,37 @@ class _MarqueeTextState extends State<_MarqueeText>
   @override
   Widget build(BuildContext context) {
     final style = widget.style ?? DefaultTextStyle.of(context).style;
+    final textDirection = Directionality.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final painter = TextPainter(
-          text: TextSpan(text: widget.text, style: style),
-          maxLines: 1,
-          textDirection: Directionality.of(context),
-          textScaler: MediaQuery.textScalerOf(context),
-        )..layout();
-        final overflow = painter.width - constraints.maxWidth;
+        final maxWidth = constraints.maxWidth;
+        final double overflow;
+        final double height;
+        if (_cachedText == widget.text &&
+            _cachedStyle == style &&
+            _cachedMaxWidth == maxWidth &&
+            _cachedTextScaler == textScaler &&
+            _cachedTextDirection == textDirection) {
+          overflow = _cachedOverflow;
+          height = _cachedHeight;
+        } else {
+          final painter = TextPainter(
+            text: TextSpan(text: widget.text, style: style),
+            maxLines: 1,
+            textDirection: textDirection,
+            textScaler: textScaler,
+          )..layout();
+          overflow = painter.width - maxWidth;
+          height = painter.height;
+          _cachedText = widget.text;
+          _cachedStyle = style;
+          _cachedMaxWidth = maxWidth;
+          _cachedTextScaler = textScaler;
+          _cachedTextDirection = textDirection;
+          _cachedOverflow = overflow;
+          _cachedHeight = height;
+        }
         if (overflow <= 0) {
           _reportOverflow(false);
           return Text(
@@ -946,13 +1050,13 @@ class _MarqueeTextState extends State<_MarqueeText>
         // The height is pinned to one text line: inside a ListTile the height
         // is unbounded, and an OverflowBox would otherwise grow without limit.
         return SizedBox(
-          height: painter.height,
+          height: height,
           child: ClipRect(
             child: OverflowBox(
               alignment: Alignment.centerLeft,
               minWidth: 0,
               maxWidth: double.infinity,
-              maxHeight: painter.height,
+              maxHeight: height,
               child: AnimatedBuilder(
                 animation: _controller,
                 child: Text(
@@ -1069,6 +1173,12 @@ class _CollectionRow extends StatelessWidget {
   }
 }
 
+class _EpisodeSectionHeaderEntry {
+  final IconData icon;
+  final String text;
+  const _EpisodeSectionHeaderEntry(this.icon, this.text);
+}
+
 class _EpisodeList extends StatelessWidget {
   final int? targetEpisodeId;
   final GlobalKey? targetKey;
@@ -1139,29 +1249,45 @@ class _EpisodeList extends StatelessWidget {
       ),
     );
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (bySource.length <= 1)
-          ...numbered.map(tile)
-        else
-          for (final s in sources) ...[
-            _sectionHeader(
-              theme,
-              Icons.source_outlined,
-              '$s · ${bySource[s]!.length} 个文件',
-            ),
-            for (final e in bySource[s]!) tile(e),
-          ],
-        if (specials.isNotEmpty) ...[
-          _sectionHeader(
-            theme,
-            Icons.auto_awesome_outlined,
-            '番外 / 特典 · ${specials.length} 个文件',
+    Widget buildEntry(Object entry) {
+      if (entry is _EpisodeSectionHeaderEntry) {
+        return RepaintBoundary(
+          child: _sectionHeader(theme, entry.icon, entry.text),
+        );
+      }
+      return RepaintBoundary(child: tile(entry as Episode));
+    }
+
+    final entries = <Object>[
+      if (bySource.length <= 1)
+        ...numbered
+      else
+        for (final s in sources) ...[
+          _EpisodeSectionHeaderEntry(
+            Icons.source_outlined,
+            '$s · ${bySource[s]!.length} 个文件',
           ),
-          for (final e in specials) tile(e),
+          ...bySource[s]!,
         ],
+      if (specials.isNotEmpty) ...[
+        _EpisodeSectionHeaderEntry(
+          Icons.auto_awesome_outlined,
+          '番外 / 特典 · ${specials.length} 个文件',
+        ),
+        ...specials,
       ],
+    ];
+
+    // When jumping to a specific watch-history episode, keep all children
+    // mounted so targetKey resolves for Scrollable.ensureVisible.
+    if (targetEpisodeId != null) {
+      return SliverList.list(
+        children: [for (final entry in entries) buildEntry(entry)],
+      );
+    }
+    return SliverList.builder(
+      itemCount: entries.length,
+      itemBuilder: (context, index) => buildEntry(entries[index]),
     );
   }
 

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../rust/api.dart' as rust;
 import '../services/scan_coordinator.dart';
@@ -50,6 +51,34 @@ class _MaintenancePageState extends ConsumerState<MaintenancePage> {
       _clearingMatchConfig ||
       _resettingConfiguration ||
       _transferringConfiguration;
+
+  Future<void> _resetSearchTags() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('恢复默认搜索标签'),
+        content: const Text('将清除表、里搜索筛选中新增的自定义标签并恢复默认顺序，是否继续？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('恢复默认'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('bangumi_saved_tags_v1');
+    await prefs.remove('bangumi_saved_tags_nsfw_v1');
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已恢复默认搜索标签')),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -147,6 +176,12 @@ class _MaintenancePageState extends ConsumerState<MaintenancePage> {
                   '下次扫描将恢复为自动分组',
                 ),
                 onTap: _maintenanceBusy ? null : _clearMatchConfig,
+              ),
+              ListTile(
+                leading: const Icon(Icons.label_off_outlined),
+                title: const Text('恢复默认搜索标签'),
+                subtitle: const Text('重置表、里搜索筛选中的自定义标签和排序，恢复为默认标签'),
+                onTap: _maintenanceBusy ? null : _resetSearchTags,
               ),
               ListTile(
                 key: const ValueKey('maintenance-reset-all'),

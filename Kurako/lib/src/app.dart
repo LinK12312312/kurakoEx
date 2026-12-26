@@ -15,6 +15,7 @@ import 'services/secure_storage_probe.dart';
 import 'state/providers.dart';
 import 'ui/theme.dart';
 import 'ui/app_viewport.dart';
+import 'ui/kurako_scroll_behavior.dart';
 import 'ui/notch_safe_area.dart';
 import 'ui/window_resize_border.dart';
 
@@ -308,6 +309,7 @@ class _AnimeBdAppState extends ConsumerState<AnimeBdApp>
             predictiveBack: predictiveBack,
           ),
           themeMode: theme.mode.flutterThemeMode,
+          scrollBehavior: const KurakoScrollBehavior(),
           home: const _StartupGate(),
           builder: (context, child) {
             Widget content = child ?? const SizedBox.shrink();

@@ -15,6 +15,8 @@ import '../ui/menu_item.dart';
 import '../widgets/anime_card.dart';
 import '../widgets/scan_progress_sheet.dart';
 import '../widgets/scroll_reveal_app_bar.dart';
+import '../services/library_folder_deleter.dart';
+import '../services/magnet_offline_settings.dart';
 import '../services/scan_coordinator.dart';
 import 'blacklist_page.dart';
 import 'detail_page.dart';
@@ -516,6 +518,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     Anime anime,
     Offset position,
   ) async {
+    final cs = Theme.of(context).colorScheme;
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
     final choice = await showMenu<String>(
       context: context,
@@ -525,8 +528,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         overlay.size.width - position.dx,
         overlay.size.height - position.dy,
       ),
-      items: const [
-        KurakoPopupMenuItem(
+      items: [
+        const KurakoPopupMenuItem(
           value: 'block',
           child: ListTile(
             leading: Icon(Icons.block_outlined),
@@ -534,16 +537,179 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             contentPadding: EdgeInsets.zero,
           ),
         ),
+        KurakoPopupMenuItem(
+          value: 'delete_folder',
+          child: ListTile(
+            leading: Icon(Icons.delete_forever_outlined, color: cs.error),
+            title: Text(
+              '删除番剧及文件夹',
+              style: TextStyle(color: cs.error),
+            ),
+            contentPadding: EdgeInsets.zero,
+          ),
+        ),
       ],
     );
-    if (choice != 'block' || !context.mounted) return;
-    await confirmAndBlacklist(
-      context,
-      ref,
-      kind: 'anime',
-      value: anime.titleRaw,
-      displayName: animeDisplayName(anime),
+    if (!context.mounted) return;
+    if (choice == 'block') {
+      await confirmAndBlacklist(
+        context,
+        ref,
+        kind: 'anime',
+        value: anime.titleRaw,
+        displayName: animeDisplayName(anime),
+      );
+    } else if (choice == 'delete_folder') {
+      await _confirmAndDeleteAnimeFolder(context, ref, anime);
+    }
+  }
+
+  Future<void> _confirmAndDeleteAnimeFolder(
+    BuildContext context,
+    WidgetRef ref,
+    Anime anime,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    AnimeDeletionPlan plan;
+    try {
+      final episodes = await rust.listEpisodes(animeId: anime.id);
+      final folders = await ref.read(foldersProvider.future);
+      final offlineCfg = await MagnetOfflineSettingsService.instance.load();
+      plan = resolveAnimeDeletionPlan(
+        episodes: episodes,
+        libraryFolders: folders,
+        offlineConfig: offlineCfg,
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('读取番剧目录失败：$e')));
+      return;
+    }
+
+    if (!context.mounted) return;
+    if (!plan.canDelete) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text(plan.blockedReason ?? '无法定位该番剧文件夹')),
+        );
+      return;
+    }
+
+    final displayName = animeDisplayName(anime);
+    final totalEps = plan.targets.fold<int>(0, (s, t) => s + t.episodeCount);
+    final cs = Theme.of(context).colorScheme;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        title: Row(
+          children: [
+            Icon(Icons.delete_forever_outlined, color: cs.error),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('删除整部番剧及文件夹？')),
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '《$displayName》· 共 $totalEps 个关联视频文件',
+                  style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: cs.errorContainer.withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final t in plan.targets) ...[
+                        Text(
+                          t.displayPath,
+                          style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                            color: cs.onErrorContainer,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '此操作将连同 CD2 / 115 网盘或本地中的整个文件夹一并删除（115 网盘文件可在回收站找回），并在完成后自动刷新番剧库。',
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
     );
+    if (confirmed != true || !context.mounted) return;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(width: 16),
+            Expanded(child: Text('正在删除文件夹并同步刷新番剧库…')),
+          ],
+        ),
+      ),
+    );
+
+    try {
+      final summary = await LibraryFolderDeleter.instance.deletePlan(plan);
+      if (context.mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(summary)));
+      unawaited(
+        ref.read(scanCoordinatorProvider.notifier).start(incremental: true),
+      );
+    } catch (e) {
+      if (context.mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('删除失败：$e')));
+    }
   }
 
   Future<void> _syncCollections(BuildContext context, WidgetRef ref) async {

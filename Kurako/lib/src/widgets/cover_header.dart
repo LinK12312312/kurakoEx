@@ -1,8 +1,9 @@
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:ui';
 
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 
 import '../rust/models.dart';
 import '../ui/cover_hero.dart';
@@ -222,53 +223,122 @@ class CoverHeaderHero extends StatelessWidget {
     // The blurred backdrop stays full-bleed; only content avoids the
     // landscape notch / cutout side.
     final safe = MediaQuery.paddingOf(context);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final contentHeight = layoutHeight ?? constraints.maxHeight;
-        return ClipRect(
-          child: OverflowBox(
-            alignment: Alignment.topCenter,
-            minWidth: constraints.maxWidth,
-            maxWidth: constraints.maxWidth,
-            minHeight: contentHeight,
-            maxHeight: contentHeight,
-            child: Stack(
-              children: [
-                Positioned.fill(child: _Backdrop(imageUrl: anime.coverUrl)),
-                Padding(
-                  padding: EdgeInsets.only(
-                    top: topInset + 8,
-                    left: inset + safe.left,
-                    right: inset + safe.right,
-                    bottom: 8,
-                  ),
-                  child: _HeaderCard(
-                    anime: anime,
-                    heroTag: heroTag,
-                    collectionControl: collectionControl,
-                  ),
-                ),
-              ],
+    final content = RepaintBoundary(
+      child: Stack(
+        children: [
+          Positioned.fill(child: _Backdrop(imageUrl: anime.coverUrl)),
+          Padding(
+            padding: EdgeInsets.only(
+              top: topInset + 8,
+              left: inset + safe.left,
+              right: inset + safe.right,
+              bottom: 8,
+            ),
+            child: _HeaderCard(
+              anime: anime,
+              heroTag: heroTag,
+              collectionControl: collectionControl,
             ),
           ),
-        );
-      },
+        ],
+      ),
+    );
+    if (layoutHeight != null) {
+      // Avoid LayoutBuilder on scroll: FlexibleSpaceBar shrinks maxHeight on
+      // every scroll pixel; OverflowBox + RepaintBoundary keeps the header
+      // subtree completely untouched so vertical scrolling stays 120fps.
+      return ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.topCenter,
+          minHeight: layoutHeight,
+          maxHeight: layoutHeight,
+          child: content,
+        ),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) => ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.topCenter,
+          minWidth: constraints.maxWidth,
+          maxWidth: constraints.maxWidth,
+          minHeight: constraints.maxHeight,
+          maxHeight: constraints.maxHeight,
+          child: content,
+        ),
+      ),
     );
   }
 }
 
-/// Blurred, dimmed, downsampled cover filling the header, with a top fade and a
-/// bottom feather that dissolves it into the page background color. Wrapped in a
-/// RepaintBoundary + decoded at low resolution so the predictive-back gesture
-/// (which transforms the whole route every frame) doesn't re-run a full-res
-/// gaussian blur per frame.
+/// Lightweight replacement for `FlexibleSpaceBar` inside pinned detail
+/// `SliverAppBar`s. Avoids both `FlexibleSpaceBar`'s per-frame `LayoutBuilder`
+/// and `_FlexibleSpaceHeaderOpacity` (`saveLayer`) by fading a solid surface
+/// scrim on top of the fixed-height [background] instead.
+class DetailFlexibleSpace extends StatelessWidget {
+  const DetailFlexibleSpace({
+    super.key,
+    required this.background,
+    required this.heroHeight,
+    this.collapseScrimColor,
+  });
+
+  final Widget background;
+  final double heroHeight;
+  final Color? collapseScrimColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = context
+        .dependOnInheritedWidgetOfExactType<FlexibleSpaceBarSettings>();
+    double fadeT = 0.0;
+    double scrollOffset = 0.0;
+    if (settings != null && settings.maxExtent > settings.minExtent) {
+      final deltaExtent = settings.maxExtent - settings.minExtent;
+      scrollOffset = (settings.maxExtent - settings.currentExtent)
+          .clamp(0.0, double.infinity);
+      final t = (1.0 - (settings.currentExtent - settings.minExtent) / deltaExtent)
+          .clamp(0.0, 1.0);
+      final fadeStart = math.max(0.0, 1.0 - kToolbarHeight / deltaExtent);
+      const fadeEnd = 1.0;
+      fadeT = fadeEnd <= fadeStart
+          ? (t >= fadeEnd ? 1.0 : 0.0)
+          : ((t - fadeStart) / (fadeEnd - fadeStart)).clamp(0.0, 1.0);
+    }
+    final surface =
+        collapseScrimColor ?? Theme.of(context).colorScheme.surface;
+    return ClipRect(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned(
+            top: -scrollOffset,
+            left: 0,
+            right: 0,
+            height: heroHeight,
+            child: background,
+          ),
+          if (fadeT > 0)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ColoredBox(
+                  color: surface.withValues(alpha: fadeT),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Blurred, dimmed, downsampled cover filling the header, dissolved into the
+/// page background color via a single painted gradient scrim. Uses a one-time
+/// pre-baked Gaussian blur at 320px width (`ImageCache`-backed) to preserve
+/// smooth high-res bokeh with zero per-frame `ImageFilter.blur` or `saveLayer`.
 class _Backdrop extends StatelessWidget {
   final String? imageUrl;
   const _Backdrop({required this.imageUrl});
-
-  static const double _blurSigma = 14.0;
-  static const double _opacity = 0.35;
-  static const double _bottomFeather = 56.0;
 
   @override
   Widget build(BuildContext context) {
@@ -283,54 +353,28 @@ class _Backdrop extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             ColoredBox(color: bg),
-            // Blurred cover, top-aligned, faded out toward the bottom.
-            ShaderMask(
-              shaderCallback: (bounds) => const LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Colors.white, Colors.transparent],
-                stops: [0.7, 1.0],
-              ).createShader(bounds),
-              blendMode: BlendMode.dstIn,
-              child: ImageFiltered(
-                imageFilter: ImageFilter.blur(
-                  sigmaX: _blurSigma,
-                  sigmaY: _blurSigma,
-                ),
-                child: Opacity(
-                  opacity: _opacity,
-                  // cacheWidth downsamples the decode; the blur hides the
-                  // loss and keeps transition frames inexpensive.
-                  child: CoverImage(
-                    key: detailBackdropCoverKey,
-                    url: url,
-                    fit: BoxFit.cover,
-                    cacheWidth: 64,
-                    fadeIn: true,
-                    waitForRouteTransition: true,
-                  ),
-                ),
-              ),
+            CoverImage(
+              key: detailBackdropCoverKey,
+              url: url,
+              fit: BoxFit.cover,
+              cacheWidth: 320,
+              filterQuality: FilterQuality.medium,
+              preBlurSigma: 4.5,
+              fadeIn: true,
+              waitForRouteTransition: true,
             ),
-            // Bottom feather into the page color so the header content and
-            // the list below share a seamless background.
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: _bottomFeather,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      bg.withValues(alpha: 0),
-                      bg.withValues(alpha: 0.6),
-                      bg,
-                    ],
-                    stops: const [0, 0.7, 1],
-                  ),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    bg.withValues(alpha: 0.65),
+                    bg.withValues(alpha: 0.65),
+                    bg.withValues(alpha: 0.88),
+                    bg,
+                  ],
+                  stops: const [0.0, 0.55, 0.85, 1.0],
                 ),
               ),
             ),
@@ -450,39 +494,104 @@ class _HeaderCard extends StatelessWidget {
   }
 }
 
+class _FastLongPress extends StatelessWidget {
+  const _FastLongPress({
+    required this.onLongPress,
+    required this.child,
+  });
+
+  static const duration = Duration(milliseconds: 280);
+
+  final VoidCallback onLongPress;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return RawGestureDetector(
+      behavior: HitTestBehavior.opaque,
+      gestures: <Type, GestureRecognizerFactory>{
+        LongPressGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+              () => LongPressGestureRecognizer(duration: duration),
+              (instance) {
+                instance.onLongPress = () {
+                  HapticFeedback.lightImpact();
+                  onLongPress();
+                };
+              },
+            ),
+      },
+      child: child,
+    );
+  }
+}
+
 class _HeaderTitles extends StatelessWidget {
   final Anime anime;
   final bool desktop;
   const _HeaderTitles({required this.anime, this.desktop = false});
 
+  void _copyTitle(
+    BuildContext context,
+    String text, {
+    required bool isTranslated,
+  }) {
+    Clipboard.setData(ClipboardData(text: text));
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(isTranslated ? '已复制译文标题' : '已复制原文标题'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final primaryTitle = _titleOf(anime);
+    final hasTranslated =
+        anime.nameCn != null && anime.nameCn!.trim().isNotEmpty;
     return Column(
       key: const ValueKey('detail-header-titles'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          _titleOf(anime),
-          style: desktop
-              ? theme.textTheme.headlineSmall
-              : theme.textTheme.titleLarge,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
+        _FastLongPress(
+          onLongPress: () => _copyTitle(
+            context,
+            primaryTitle,
+            isTranslated: hasTranslated,
+          ),
+          child: Text(
+            primaryTitle,
+            style: desktop
+                ? theme.textTheme.headlineSmall
+                : theme.textTheme.titleLarge,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
         if (anime.name != null &&
             anime.name!.isNotEmpty &&
-            anime.name != _titleOf(anime)) ...[
+            anime.name != primaryTitle) ...[
           const SizedBox(height: 2),
-          Text(
-            anime.name!,
-            style:
-                (desktop
-                        ? theme.textTheme.bodyMedium
-                        : theme.textTheme.bodySmall)
-                    ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+          _FastLongPress(
+            onLongPress: () => _copyTitle(
+              context,
+              anime.name!,
+              isTranslated: false,
+            ),
+            child: Text(
+              anime.name!,
+              style:
+                  (desktop
+                          ? theme.textTheme.bodyMedium
+                          : theme.textTheme.bodySmall)
+                      ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ],
       ],
@@ -525,6 +634,7 @@ class _CollapsibleHistogram extends StatelessWidget {
       // Strip the ExpansionTile dividers so it blends into the header.
       data: theme.copyWith(dividerColor: Colors.transparent),
       child: ExpansionTile(
+        key: const PageStorageKey<String>('cover-rating-histogram'),
         tilePadding: EdgeInsets.zero,
         childrenPadding: const EdgeInsets.only(bottom: 8),
         title: Text(
@@ -709,7 +819,8 @@ class _Facts extends StatelessWidget {
 /// Tags + summary section, shown below the hero in the scrolling body.
 class CoverHeaderBody extends StatelessWidget {
   final Anime anime;
-  const CoverHeaderBody({super.key, required this.anime});
+  final void Function(String tag)? onTagTap;
+  const CoverHeaderBody({super.key, required this.anime, this.onTagTap});
 
   @override
   Widget build(BuildContext context) {
@@ -721,34 +832,67 @@ class CoverHeaderBody extends StatelessWidget {
         .toList();
     final tagCounts = _tagCountMap(anime);
     final inset = adaptiveContentInset(context);
-    return Padding(
-      padding: EdgeInsets.fromLTRB(inset, 8, inset, 0),
-      child: Column(
+    return RepaintBoundary(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(inset, 8, inset, 0),
+        child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (tags.isNotEmpty) ...[
             Text('标签', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Wrap(
-              spacing: 6,
-              runSpacing: 6,
+              spacing: 8,
+              runSpacing: 8,
               children: [
                 for (final t in tags)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainerHighest,
+                  Material(
+                    color: theme.colorScheme.surfaceContainerLowest,
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10),
+                      side: BorderSide(
+                        color: theme.colorScheme.outlineVariant.withValues(
+                          alpha: 0.75,
+                        ),
+                      ),
                     ),
-                    child: Text(
-                      tagCounts[t.trim()] == null
-                          ? t.trim()
-                          : '${t.trim()}  ${tagCounts[t.trim()]}',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: onTagTap == null
+                          ? null
+                          : () => onTagTap!(t.trim()),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        child: Text.rich(
+                          TextSpan(
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontSize: 13.5,
+                              height: 1.2,
+                            ),
+                            children: [
+                              TextSpan(
+                                text: t.trim(),
+                                style: TextStyle(
+                                  color: theme.colorScheme.onSurface,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              if (tagCounts[t.trim()] != null) ...[
+                                const TextSpan(text: ' '),
+                                TextSpan(
+                                  text: '${tagCounts[t.trim()]}',
+                                  style: TextStyle(
+                                    color: theme.colorScheme.primary,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -763,11 +907,13 @@ class CoverHeaderBody extends StatelessWidget {
           ],
         ],
       ),
+    ),
     );
   }
 }
 
-/// Summary collapsed to a few lines with a 展开/收起 toggle.
+/// Summary shown inline when within 4 lines (no button, no extra whitespace),
+/// and collapsed to 4 lines with a compact 加载更多/收起 toggle when longer.
 class _ExpandableSummary extends StatefulWidget {
   final String text;
   const _ExpandableSummary({required this.text});
@@ -777,32 +923,101 @@ class _ExpandableSummary extends StatefulWidget {
 }
 
 class _ExpandableSummaryState extends State<_ExpandableSummary> {
+  static const _collapsedMaxLines = 4;
   bool _expanded = false;
+  late String _normalized = _normalize(widget.text);
+  String? _cachedText;
+  TextStyle? _cachedStyle;
+  double? _cachedMaxWidth;
+  TextScaler? _cachedTextScaler;
+  TextDirection? _cachedTextDirection;
+  bool _cachedExceeds = false;
+
+  static String _normalize(String text) => text
+      .replaceAll('\r\n', '\n')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .trim();
+
+  @override
+  void didUpdateWidget(_ExpandableSummary oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _normalized = _normalize(widget.text);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        AnimatedSize(
-          duration: const Duration(milliseconds: 180),
-          alignment: Alignment.topCenter,
-          child: Text(
-            widget.text,
-            style: theme.textTheme.bodyMedium?.copyWith(height: 1.5),
-            maxLines: _expanded ? null : 5,
-            overflow: _expanded ? TextOverflow.visible : TextOverflow.ellipsis,
-          ),
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton(
-            onPressed: () => setState(() => _expanded = !_expanded),
-            child: Text(_expanded ? '收起' : '加载更多'),
-          ),
-        ),
-      ],
+    final style = theme.textTheme.bodyMedium?.copyWith(height: 1.5);
+    final textDirection = Directionality.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
+    final normalized = _normalized;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final bool exceeds;
+        if (_cachedText == normalized &&
+            _cachedStyle == style &&
+            _cachedMaxWidth == maxWidth &&
+            _cachedTextScaler == textScaler &&
+            _cachedTextDirection == textDirection) {
+          exceeds = _cachedExceeds;
+        } else {
+          final painter = TextPainter(
+            text: TextSpan(text: normalized, style: style),
+            textDirection: textDirection,
+            textScaler: textScaler,
+            maxLines: _collapsedMaxLines,
+          )..layout(maxWidth: maxWidth);
+          exceeds = painter.didExceedMaxLines;
+          _cachedText = normalized;
+          _cachedStyle = style;
+          _cachedMaxWidth = maxWidth;
+          _cachedTextScaler = textScaler;
+          _cachedTextDirection = textDirection;
+          _cachedExceeds = exceeds;
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            AnimatedSize(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: Text(
+                normalized,
+                style: style,
+                maxLines: (!exceeds || _expanded) ? null : _collapsedMaxLines,
+                overflow: (!exceeds || _expanded)
+                    ? TextOverflow.visible
+                    : TextOverflow.ellipsis,
+              ),
+            ),
+            if (exceeds) ...[
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    minimumSize: Size.zero,
+                  ),
+                  onPressed: () => setState(() => _expanded = !_expanded),
+                  child: Text(_expanded ? '收起' : '加载更多'),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 }
