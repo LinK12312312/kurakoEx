@@ -46,6 +46,12 @@ class BangumiOAuth {
   }) async {
     final state = _newOAuthState();
     final authUri = Uri.parse(await rust.oauthAuthorizeUrl());
+    final clientId = (authUri.queryParameters['client_id'] ?? '').trim();
+    if (clientId.isEmpty || clientId == 'your_bangumi_app_id') {
+      throw const OAuthException(
+        '当前自编译版本未配置 Bangumi OAuth 应用凭据，请改用「个人访问令牌登录」，或在 rust/src/secrets.rs 中填入 App ID 后重新编译。',
+      );
+    }
     final authUrl = authUri
         .replace(queryParameters: {...authUri.queryParameters, 'state': state})
         .toString();

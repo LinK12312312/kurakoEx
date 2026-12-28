@@ -285,7 +285,23 @@ class _BangumiSubjectDetailPageState
 
   @override
   Widget build(BuildContext context) {
-    final expandedHeight = coverHeaderExpandedHeight(context, _anime);
+    final libraryList = ref.watch(animeListProvider).asData?.value;
+    int? libraryEpisodeCount;
+    if (libraryList != null) {
+      for (final a in libraryList) {
+        if (a.bangumiId?.toInt() == widget.item.id) {
+          libraryEpisodeCount = a.episodeCount;
+          break;
+        }
+      }
+    }
+
+    final expandedHeight = coverHeaderExpandedHeight(
+      context,
+      _anime,
+      hasMultiActions: true,
+      hasInLibraryBadge: libraryEpisodeCount != null,
+    );
     final collapsedHeight = MediaQuery.paddingOf(context).top + kToolbarHeight;
     _titleRevealOffset = (expandedHeight - collapsedHeight - 24).clamp(
       160.0,
@@ -320,16 +336,6 @@ class _BangumiSubjectDetailPageState
     title = SizedBox(width: double.infinity, height: kToolbarHeight, child: title);
     if (useCustomCaption) title = WindowDragArea(child: title);
 
-    final libraryList = ref.watch(animeListProvider).asData?.value;
-    int? libraryEpisodeCount;
-    if (libraryList != null) {
-      for (final a in libraryList) {
-        if (a.bangumiId?.toInt() == widget.item.id) {
-          libraryEpisodeCount = a.episodeCount;
-          break;
-        }
-      }
-    }
     final heroControl = ListenableBuilder(
       listenable: _aniRss,
       builder: (context, _) {
@@ -421,6 +427,7 @@ class _BangumiSubjectDetailPageState
                     layoutHeight:
                         expandedHeight + MediaQuery.paddingOf(context).top,
                     collectionControl: heroControl,
+                    placeControlBelowCoverOnNarrow: true,
                   ),
                 ),
               ),

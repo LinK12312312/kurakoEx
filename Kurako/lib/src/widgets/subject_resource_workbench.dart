@@ -73,6 +73,13 @@ class SubjectResourceHeroActions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final narrow = MediaQuery.sizeOf(context).width < 600;
+    final compactStyle = narrow
+        ? FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            visualDensity: VisualDensity.compact,
+          )
+        : null;
     return Wrap(
       spacing: 8,
       runSpacing: 6,
@@ -80,11 +87,13 @@ class SubjectResourceHeroActions extends StatelessWidget {
       children: [
         collectionButton,
         FilledButton.tonalIcon(
+          style: compactStyle,
           onPressed: onOpenMagnetSearch,
           icon: const Icon(Icons.bolt_rounded, size: 18),
           label: const Text('搜索磁力'),
         ),
         FilledButton.tonalIcon(
+          style: compactStyle,
           onPressed: onOpenAniRss,
           icon: MikanIcon(
             size: 17,

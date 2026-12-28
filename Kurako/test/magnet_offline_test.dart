@@ -3,10 +3,14 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kurako/src/pages/magnet_offline_settings_page.dart';
+import 'package:kurako/src/rust/models.dart';
 import 'package:kurako/src/services/cloud_offline_client.dart';
 import 'package:kurako/src/services/magnet_offline_organizer.dart';
 import 'package:kurako/src/services/magnet_offline_settings.dart';
 import 'package:kurako/src/services/magnet_search_service.dart';
+import 'package:kurako/src/widgets/cover_header.dart';
+import 'package:kurako/src/widgets/subject_resource_workbench.dart';
+import 'package:material_ui/material_ui.dart';
 
 void main() {
   group('WebDAV origin extraction', () {
@@ -1096,6 +1100,86 @@ void main() {
         );
       }
     });
+  });
+
+  testWidgets('phone portrait detail hero keeps magnet & Ani-RSS buttons unclipped below cover', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const sampleAnime = Anime(
+      id: 633836,
+      titleRaw: 'Re：从零开始的异世界生活 第四季 夺还篇',
+      bangumiId: 633836,
+      name: 'Re:ゼロから始める異世界生活 4th season 奪還編',
+      nameCn: 'Re：从零开始的异世界生活 第四季 夺还篇',
+      airDate: '2026-08-12',
+      airWeekday: 3,
+      totalEps: 8,
+      rating: 7.4,
+      ratingTotal: 5589,
+      ratingRank: 1949,
+      hasNewFiles: false,
+      collection: 2,
+      matchConfidence: 'high',
+      corrected: false,
+      episodeCount: 0,
+      watchedCount: 0,
+      specialCount: 0,
+    );
+
+    late double expandedHeight;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) {
+              expandedHeight = coverHeaderExpandedHeight(
+                context,
+                sampleAnime,
+                hasMultiActions: true,
+                hasInLibraryBadge: true,
+              );
+              return SizedBox(
+                height: expandedHeight,
+                child: CoverHeaderHero(
+                  anime: sampleAnime,
+                  topInset: kToolbarHeight,
+                  layoutHeight: expandedHeight,
+                  placeControlBelowCoverOnNarrow: true,
+                  collectionControl: SubjectResourceHeroActions(
+                    collectionButton: FilledButton.tonal(
+                      onPressed: () {},
+                      child: const Text('在看'),
+                    ),
+                    onOpenMagnetSearch: () {},
+                    onOpenAniRss: () {},
+                    libraryEpisodeCount: 8,
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final coverRect = tester.getRect(
+      find.byKey(const ValueKey('detail-header-cover')),
+    );
+    final magnetRect = tester.getRect(find.text('搜索磁力'));
+    final aniRssRect = tester.getRect(find.text('Ani-RSS'));
+    final heroRect = tester.getRect(find.byType(CoverHeaderHero));
+
+    // Action row sits below the cover on portrait phone and fully fits inside
+    // the expanded hero box without getting clipped by the bottom tab bar.
+    expect(magnetRect.top, greaterThanOrEqualTo(coverRect.bottom));
+    expect(magnetRect.bottom, lessThanOrEqualTo(heroRect.bottom));
+    expect(aniRssRect.bottom, lessThanOrEqualTo(heroRect.bottom));
+    expect(tester.takeException(), isNull);
   });
 }
 

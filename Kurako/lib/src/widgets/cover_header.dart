@@ -21,7 +21,12 @@ const detailBackdropCoverKey = ValueKey<String>('detail-backdrop-cover');
 
 /// Responsive expanded extent for the detail header. The bounds leave room for
 /// large text without turning the fixed header into a full-screen surface.
-double coverHeaderExpandedHeight(BuildContext context, Anime anime) {
+double coverHeaderExpandedHeight(
+  BuildContext context,
+  Anime anime, {
+  bool hasMultiActions = false,
+  bool hasInLibraryBadge = false,
+}) {
   if (coverHeaderUsesNarrowLayout(context)) {
     const coverHeight = 152.0 * 214 / 150;
     final contentWidth = adaptiveContentWidth(context);
@@ -58,12 +63,31 @@ double coverHeaderExpandedHeight(BuildContext context, Anime anime) {
       contentWidth - 152 - 12,
       desktop: false,
       showTitle: false,
+      includeFooter: !hasMultiActions,
     );
+    var extraBelowCover = 0.0;
+    if (hasMultiActions) {
+      final scale = textScaler.scale(1.0);
+      final singleRowMinWidth = 318.0 * scale;
+      final rowHeight = math.max(48.0, 48.0 * scale);
+      final pillHeight = math.max(30.0, 28.0 * scale);
+      final double actionHeight;
+      if (contentWidth >= singleRowMinWidth) {
+        actionHeight = hasInLibraryBadge
+            ? rowHeight + 6 + pillHeight
+            : rowHeight;
+      } else {
+        actionHeight =
+            rowHeight * 2 + 6 + (hasInLibraryBadge ? 6 + pillHeight : 0);
+      }
+      extraBelowCover = 10 + actionHeight + 4;
+    }
     return kToolbarHeight +
         8 +
         titleHeight +
         10 +
         math.max(coverHeight, factsHeight) +
+        extraBelowCover +
         8;
   }
   final coverWidth = useCustomCaption ? 196.0 : 168.0;
@@ -90,6 +114,7 @@ double _coverFactsHeight(
   double factsWidth, {
   required bool desktop,
   required bool showTitle,
+  bool includeFooter = true,
 }) {
   final theme = Theme.of(context);
   final textScaler = MediaQuery.textScalerOf(context);
@@ -177,10 +202,12 @@ double _coverFactsHeight(
         4;
   }
   // Both the collection button and unmatched chip keep a 48dp touch extent.
-  factsHeight += math.max(
-    48,
-    measuredHeight('待匹配', theme.textTheme.labelLarge, 1, factsWidth) + 20,
-  );
+  if (includeFooter) {
+    factsHeight += math.max(
+      48,
+      measuredHeight('待匹配', theme.textTheme.labelLarge, 1, factsWidth) + 20,
+    );
+  }
   return factsHeight;
 }
 
@@ -208,6 +235,7 @@ class CoverHeaderHero extends StatelessWidget {
   final double topInset;
   final double? layoutHeight;
   final Widget? collectionControl;
+  final bool placeControlBelowCoverOnNarrow;
   const CoverHeaderHero({
     super.key,
     required this.anime,
@@ -215,6 +243,7 @@ class CoverHeaderHero extends StatelessWidget {
     this.topInset = 0,
     this.layoutHeight,
     this.collectionControl,
+    this.placeControlBelowCoverOnNarrow = false,
   });
 
   @override
@@ -238,6 +267,7 @@ class CoverHeaderHero extends StatelessWidget {
               anime: anime,
               heroTag: heroTag,
               collectionControl: collectionControl,
+              placeControlBelowCoverOnNarrow: placeControlBelowCoverOnNarrow,
             ),
           ),
         ],
@@ -392,10 +422,12 @@ class _HeaderCard extends StatelessWidget {
   final Anime anime;
   final Object? heroTag;
   final Widget? collectionControl;
+  final bool placeControlBelowCoverOnNarrow;
   const _HeaderCard({
     required this.anime,
     this.collectionControl,
     this.heroTag,
+    this.placeControlBelowCoverOnNarrow = false,
   });
 
   @override
@@ -403,6 +435,7 @@ class _HeaderCard extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final narrow = constraints.maxWidth < 560;
+        final controlBelowCover = narrow && placeControlBelowCoverOnNarrow;
         // Desktop windows are typically viewed from further away / at higher
         // resolutions than a phone in hand, so bump the cover, histogram and
         // facts text up a notch there. Row uses crossAxisAlignment.start
@@ -449,6 +482,7 @@ class _HeaderCard extends StatelessWidget {
                           constraints.maxWidth - coverW - 12,
                           desktop: false,
                           showTitle: false,
+                          includeFooter: !controlBelowCover,
                         ),
                       )
                     : null,
@@ -456,8 +490,11 @@ class _HeaderCard extends StatelessWidget {
                   anime: anime,
                   desktop: desktop,
                   showTitle: !narrow,
-                  collectionControl: collectionControl,
-                  alignControlToBottom: narrow,
+                  collectionControl: controlBelowCover
+                      ? null
+                      : collectionControl,
+                  showFooter: !controlBelowCover,
+                  alignControlToBottom: narrow && !controlBelowCover,
                 ),
               ),
             ),
@@ -479,12 +516,37 @@ class _HeaderCard extends StatelessWidget {
         );
 
         if (narrow) {
+          final hasFooterBelow =
+              controlBelowCover &&
+              (collectionControl != null || anime.bangumiId == null);
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               _HeaderTitles(anime: anime),
               const SizedBox(height: 10),
               coverRow,
+              if (hasFooterBelow) ...[
+                const SizedBox(height: 10),
+                Align(
+                  key: const ValueKey('detail-collection-control'),
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      ?collectionControl,
+                      if (anime.bangumiId == null)
+                        Chip(
+                          label: const Text('待匹配'),
+                          backgroundColor:
+                              Theme.of(context).colorScheme.errorContainer,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           );
         }
@@ -656,12 +718,14 @@ class _Facts extends StatelessWidget {
   final bool desktop;
   final bool showTitle;
   final Widget? collectionControl;
+  final bool showFooter;
   final bool alignControlToBottom;
   const _Facts({
     required this.anime,
     this.desktop = false,
     this.showTitle = true,
     this.collectionControl,
+    this.showFooter = true,
     this.alignControlToBottom = false,
   });
 
@@ -673,7 +737,8 @@ class _Facts extends StatelessWidget {
       if (anime.airWeekday != null) ('更新', weekdays[anime.airWeekday!.toInt()]),
       if (anime.totalEps != null) ('话数', '${anime.totalEps} 话'),
     ];
-    final hasFooter = collectionControl != null || anime.bangumiId == null;
+    final hasFooter =
+        showFooter && (collectionControl != null || anime.bangumiId == null);
     final footer = hasFooter
         ? Align(
             key: const ValueKey('detail-collection-control'),

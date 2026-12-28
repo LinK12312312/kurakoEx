@@ -360,6 +360,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               onPressed: _loggingIn ? null : _showPersonalTokenDialog,
             ),
           ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              '若直连无法打开 Bangumi 授权页，可先在下方开启反向代理，或改用个人访问令牌登录。',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         ],
         if (settings.isLoggedIn) ...[
           const SizedBox(height: 8),
