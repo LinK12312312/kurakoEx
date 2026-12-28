@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/bangumi_discovery_service.dart';
 import '../services/bangumi_mirror.dart';
 import '../services/cover_repository.dart';
+import '../state/providers.dart';
 import '../widgets/discovery_poster_card.dart';
 import '../widgets/nsfw_mode_icon.dart';
 import 'bangumi_search_page.dart';
@@ -59,6 +61,9 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
   bool _hotLoading = true;
   bool _hotLoadingMore = false;
   String? _hotError;
+  Timer? _slowLoadTimer;
+  bool _showSlowNetworkHint = false;
+  bool _enablingMirror = false;
 
   // Separate in-memory snapshots so switching between 表 and 里 is instant.
   ({
@@ -116,10 +121,108 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
 
   @override
   void dispose() {
+    _slowLoadTimer?.cancel();
     _scrollController
       ..removeListener(_onScrollChanged)
       ..dispose();
     super.dispose();
+  }
+
+  void _startSlowLoadTimer() {
+    _slowLoadTimer?.cancel();
+    if (_showSlowNetworkHint) {
+      setState(() => _showSlowNetworkHint = false);
+    }
+    if (_nsfwMode || BangumiMirrorService.instance.enabled) return;
+    _slowLoadTimer = Timer(const Duration(seconds: 5), () {
+      if (!mounted) return;
+      if (_hotLoading &&
+          _hotItems.isEmpty &&
+          !_nsfwMode &&
+          !BangumiMirrorService.instance.enabled) {
+        setState(() => _showSlowNetworkHint = true);
+      }
+    });
+  }
+
+  void _clearSlowLoadTimer() {
+    _slowLoadTimer?.cancel();
+    _slowLoadTimer = null;
+    if (_showSlowNetworkHint && mounted) {
+      _showSlowNetworkHint = false;
+    }
+  }
+
+  Future<void> _enableMirrorAndReload() async {
+    if (_enablingMirror) return;
+    setState(() => _enablingMirror = true);
+    try {
+      var verified = await BangumiMirrorService.instance.enableDirect();
+      if (!verified && mounted) {
+        verified = await BangumiMirrorService.instance.verifyAndEnable(context);
+      }
+      if (!mounted) return;
+      try {
+        await ProviderScope.containerOf(
+          context,
+          listen: false,
+        ).read(bangumiMirrorProvider.notifier).set(verified);
+      } catch (_) {}
+      if (!mounted) return;
+      if (verified) {
+        setState(() {
+          _enablingMirror = false;
+          _showSlowNetworkHint = false;
+          _hotError = null;
+        });
+        unawaited(_loadRecentHot(reset: true, clearFirst: true));
+        if (_calendarByWeekday == null) {
+          unawaited(_loadCalendar(force: true, silent: true));
+        }
+        return;
+      }
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              BangumiMirrorService.instance.message ??
+                  bangumiMirrorFailureMessage,
+            ),
+          ),
+        );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                BangumiMirrorService.instance.message ??
+                    bangumiMirrorFailureMessage,
+              ),
+            ),
+          );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _enablingMirror = false);
+      }
+    }
+  }
+
+  void _warmCoversPolitely(Iterable<String?> urls) {
+    final list = urls.whereType<String>().toList(growable: false);
+    if (list.isEmpty) return;
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 600)).then((_) {
+        if (!mounted) return;
+        CoverRepository.instance.warmLibrary(
+          list,
+          BangumiMirrorService.instance,
+        );
+      }),
+    );
   }
 
   void _onScrollChanged() {
@@ -244,11 +347,13 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
           _hotLoadingMore = false;
           _hotError = null;
         });
+        _startSlowLoadTimer();
       } else if (!silentIfHasData || _hotItems.isEmpty) {
         setState(() {
           _hotLoading = true;
           _hotError = null;
         });
+        _startSlowLoadTimer();
       }
     } else {
       if (_hotLoadingMore || _hotLoading) return;
@@ -271,9 +376,10 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
           return;
         }
 
-        if (clearFirst) {
-          // User explicitly changed sort or time window: show page 1 as soon
-          // as it arrives, then silently prefetch up to page 3 (60 items).
+        if (clearFirst || _hotItems.isEmpty) {
+          // Cold start (new device / empty cache) or explicit sort/window change:
+          // render page 1 immediately so the first screen appears 3x faster,
+          // then silently prefetch up to page 3 (60 items) in the background.
           final res = await _service.fetchRecentHot(
             limit: pageSize,
             offset: 0,
@@ -283,6 +389,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
             persistCache: false,
           );
           if (!mounted || gen != _hotLoadGen) return;
+          _clearSlowLoadTimer();
           final fetched = List<DiscoveryAnimeItem>.of(res.items);
           final total = res.total;
           final offset = res.consumed;
@@ -297,10 +404,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
             _hotError = null;
           });
           _saveHotSnapshotAndCache(fetched, total, offset);
-          CoverRepository.instance.warmLibrary(
-            fetched.map((e) => e.coverUrl),
-            BangumiMirrorService.instance,
-          );
+          _warmCoversPolitely(fetched.map((e) => e.coverUrl));
           if (res.consumed >= pageSize && (total == 0 || offset < total)) {
             unawaited(_prefetchHotAhead(gen, targetLoaded: 60));
           }
@@ -342,6 +446,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
         }
 
         if (!mounted || gen != _hotLoadGen) return;
+        _clearSlowLoadTimer();
         setState(() {
           _hotItems
             ..clear()
@@ -353,10 +458,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
           _hotError = null;
         });
         _saveHotSnapshotAndCache(fetched, total, offset);
-        CoverRepository.instance.warmLibrary(
-          fetched.map((e) => e.coverUrl),
-          BangumiMirrorService.instance,
-        );
+        _warmCoversPolitely(fetched.map((e) => e.coverUrl));
       } else {
         final offset = _hotServerOffset;
         final res = await _service.fetchRecentHot(
@@ -388,6 +490,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
       }
     } catch (e) {
       if (!mounted || gen != _hotLoadGen) return;
+      _clearSlowLoadTimer();
       setState(() {
         _hotLoading = false;
         _hotLoadingMore = false;
@@ -1052,7 +1155,64 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
 
   Widget _buildRecentHotBody(BuildContext context, DateTime now) {
     if (_hotLoading && _hotItems.isEmpty) {
-      return const DiscoveryPosterSkeletonGrid();
+      if (!_showSlowNetworkHint ||
+          _nsfwMode ||
+          BangumiMirrorService.instance.enabled) {
+        return const DiscoveryPosterSkeletonGrid();
+      }
+      final cs = Theme.of(context).colorScheme;
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+            child: Material(
+              color: cs.secondaryContainer.withValues(alpha: 0.7),
+              borderRadius: BorderRadius.circular(14),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.speed_rounded,
+                      size: 18,
+                      color: cs.onSecondaryContainer,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '直连 Bangumi 较慢？可开启反向代理加速加载',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: cs.onSecondaryContainer,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.tonal(
+                      onPressed: _enablingMirror
+                          ? null
+                          : _enableMirrorAndReload,
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: _enablingMirror
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('开启反向代理'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const Expanded(child: DiscoveryPosterSkeletonGrid()),
+        ],
+      );
     }
     if (_hotError != null && _hotItems.isEmpty) {
       return _buildErrorState(
@@ -1261,10 +1421,29 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
               ),
             ),
             const SizedBox(height: 16),
-            FilledButton.tonalIcon(
-              onPressed: onRetry,
-              icon: const Icon(Icons.refresh),
-              label: const Text('重试'),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('重试'),
+                ),
+                if (!_nsfwMode && !BangumiMirrorService.instance.enabled)
+                  OutlinedButton.icon(
+                    onPressed: _enablingMirror ? null : _enableMirrorAndReload,
+                    icon: _enablingMirror
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.route_outlined, size: 18),
+                    label: const Text('开启反向代理并重试'),
+                  ),
+              ],
             ),
           ],
         ),

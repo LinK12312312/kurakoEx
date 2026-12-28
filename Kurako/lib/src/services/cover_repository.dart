@@ -26,12 +26,17 @@ class CoverLoadException implements Exception {
 /// Disk identity is independent of the selected CDN. Request headers never
 /// enter the key or leave the selected host.
 class CoverRepository {
-  static final instance = CoverRepository();
+  static final instance = CoverRepository(persistAsync: true);
+  static final HttpClient _downloadClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..idleTimeout = const Duration(seconds: 30)
+    ..maxConnectionsPerHost = 6;
   final Future<Directory> Function() directory;
   final CoverFetcher fetch;
   final Future<void> Function(Uint8List) validate;
   final Future<Uint8List?> Function(String)? legacyLookup;
   final void Function()? onPersistenceFailure;
+  final bool persistAsync;
   final int memoryBudget;
   final int diskBudget;
   final _memory = <String, Uint8List>{};
@@ -95,6 +100,7 @@ class CoverRepository {
     Future<void> Function(Uint8List)? validate,
     Future<Uint8List?> Function(String)? legacyLookup,
     this.onPersistenceFailure,
+    this.persistAsync = false,
     this.memoryBudget = 128 * 1024 * 1024,
     this.diskBudget = 512 * 1024 * 1024,
   }) : directory = directory ?? _defaultDirectory,
@@ -181,7 +187,13 @@ class CoverRepository {
       throw const CoverLoadException();
     }
     await validate(bytes);
-    if (file != null) await _persist(file, bytes);
+    if (file != null) {
+      if (persistAsync) {
+        unawaited(_persist(file, bytes));
+      } else {
+        await _persist(file, bytes);
+      }
+    }
     return bytes;
   }
 
@@ -191,7 +203,7 @@ class CoverRepository {
         await file.parent.create(recursive: true);
         final temp = File('${file.path}.part');
         try {
-          await temp.writeAsBytes(bytes, flush: true);
+          await temp.writeAsBytes(bytes, flush: false);
           await temp.rename(file.path);
         } finally {
           if (await temp.exists()) await temp.delete();
@@ -351,58 +363,53 @@ class CoverRepository {
     Map<String, String> headers,
     String mirrorHost,
   ) async {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15);
-    try {
-      return await (() async {
-        var target = uri;
-        for (var redirect = 0; redirect <= 3; redirect++) {
-          final request = await client.getUrl(target);
-          request.followRedirects = false;
-          headers.forEach(request.headers.set);
-          final response = await request.close();
-          if ({301, 302, 303, 307, 308}.contains(response.statusCode)) {
-            final location = response.headers.value(HttpHeaders.locationHeader);
-            if (uri.host == mirrorHost || location == null) {
-              throw const CoverLoadException();
-            }
-            final next = target.resolve(location);
-            if (next.scheme != 'https' ||
-                next.host != uri.host ||
-                next.userInfo.isNotEmpty ||
-                next.hasPort) {
-              throw const CoverLoadException();
-            }
-            target = next;
-            continue;
-          }
-          if ({429, 500, 502, 503, 504}.contains(response.statusCode)) {
-            await response.drain<void>();
-            throw const _RetryableCoverException();
-          }
-          if (response.statusCode != HttpStatus.ok ||
-              response.headers.contentType?.primaryType != 'image') {
-            await response.drain<void>();
+    return (() async {
+      var target = uri;
+      for (var redirect = 0; redirect <= 3; redirect++) {
+        final request = await _downloadClient.getUrl(target);
+        request.followRedirects = false;
+        headers.forEach(request.headers.set);
+        final response = await request.close();
+        if ({301, 302, 303, 307, 308}.contains(response.statusCode)) {
+          final location = response.headers.value(HttpHeaders.locationHeader);
+          await response.drain<void>();
+          if (uri.host == mirrorHost || location == null) {
             throw const CoverLoadException();
           }
-          final result = BytesBuilder(copy: false);
-          await for (final chunk in response) {
-            if (result.length + chunk.length > 8 * 1024 * 1024) {
-              throw const CoverLoadException();
-            }
-            result.add(chunk);
+          final next = target.resolve(location);
+          if (next.scheme != 'https' ||
+              next.host != uri.host ||
+              next.userInfo.isNotEmpty ||
+              next.hasPort) {
+            throw const CoverLoadException();
           }
-          final bytes = result.takeBytes();
-          if (bytes.isEmpty) {
-            throw const _RetryableCoverException();
-          }
-          return bytes;
+          target = next;
+          continue;
         }
-        throw const CoverLoadException();
-      })().timeout(const Duration(seconds: 40));
-    } finally {
-      client.close(force: true);
-    }
+        if ({429, 500, 502, 503, 504}.contains(response.statusCode)) {
+          await response.drain<void>();
+          throw const _RetryableCoverException();
+        }
+        if (response.statusCode != HttpStatus.ok ||
+            response.headers.contentType?.primaryType != 'image') {
+          await response.drain<void>();
+          throw const CoverLoadException();
+        }
+        final result = BytesBuilder(copy: false);
+        await for (final chunk in response) {
+          if (result.length + chunk.length > 8 * 1024 * 1024) {
+            throw const CoverLoadException();
+          }
+          result.add(chunk);
+        }
+        final bytes = result.takeBytes();
+        if (bytes.isEmpty) {
+          throw const _RetryableCoverException();
+        }
+        return bytes;
+      }
+      throw const CoverLoadException();
+    })().timeout(const Duration(seconds: 40));
   }
 }
 

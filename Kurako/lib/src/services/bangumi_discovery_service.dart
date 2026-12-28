@@ -1272,6 +1272,14 @@ class BangumiDiscoveryService {
   final SecureStorageBangumiCredentialStore _creds =
       SecureStorageBangumiCredentialStore();
 
+  /// Persistent Keep-Alive client shared by non-cancellable API requests so
+  /// sequential pages & metadata fetches reuse TLS connections instead of
+  /// redoing DNS + TCP + TLS handshakes every call.
+  late final HttpClient _sharedClient = HttpClient()
+    ..connectionTimeout = _timeout
+    ..idleTimeout = const Duration(seconds: 30)
+    ..maxConnectionsPerHost = 6;
+
   String? _cachedUsername;
   Future<void> _cacheWriteQueue = Future.value();
 
@@ -3170,42 +3178,37 @@ class BangumiDiscoveryService {
       'https://next.bgm.tv/p1/search/subjects?limit=$limit&offset=$offset',
     );
     final payload = utf8.encode(jsonEncode(body));
-    final client = HttpClient()..connectionTimeout = _p1SearchTimeout;
-    try {
-      final req = await client.postUrl(uri).timeout(_p1SearchTimeout);
-      req.headers.set(HttpHeaders.userAgentHeader, 'Kurako/1.0');
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      req.headers.contentType = ContentType.json;
-      req.contentLength = payload.length;
-      req.add(payload);
-      final resp = await req.close().timeout(_p1SearchTimeout);
-      final text = await resp
-          .transform(utf8.decoder)
-          .join()
-          .timeout(_p1SearchTimeout);
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        throw HttpException('Bangumi p1 错误 (HTTP ${resp.statusCode})', uri: uri);
-      }
-      final decoded = jsonDecode(text);
-      if (decoded is! Map<String, dynamic>) {
-        throw const FormatException('Bangumi p1 返回格式异常');
-      }
-      final rawList = decoded['data'] as List? ?? const [];
-      final total = (decoded['total'] as num?)?.toInt() ?? rawList.length;
-      final items = <DiscoveryAnimeItem>[];
-      final seen = <int>{};
-      for (final raw in rawList) {
-        if (raw is! Map) continue;
-        final parsed = BangumiPersonCastItem.fromP1Subject(
-          Map<String, dynamic>.from(raw),
-        ).item;
-        if (parsed.nsfw || parsed.id <= 0) continue;
-        if (seen.add(parsed.id)) items.add(parsed);
-      }
-      return (items: items, total: total, consumed: rawList.length);
-    } finally {
-      client.close(force: true);
+    final req = await _sharedClient.postUrl(uri).timeout(_p1SearchTimeout);
+    req.headers.set(HttpHeaders.userAgentHeader, 'Kurako/1.0');
+    req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    req.headers.contentType = ContentType.json;
+    req.contentLength = payload.length;
+    req.add(payload);
+    final resp = await req.close().timeout(_p1SearchTimeout);
+    final text = await resp
+        .transform(utf8.decoder)
+        .join()
+        .timeout(_p1SearchTimeout);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw HttpException('Bangumi p1 错误 (HTTP ${resp.statusCode})', uri: uri);
     }
+    final decoded = jsonDecode(text);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Bangumi p1 返回格式异常');
+    }
+    final rawList = decoded['data'] as List? ?? const [];
+    final total = (decoded['total'] as num?)?.toInt() ?? rawList.length;
+    final items = <DiscoveryAnimeItem>[];
+    final seen = <int>{};
+    for (final raw in rawList) {
+      if (raw is! Map) continue;
+      final parsed = BangumiPersonCastItem.fromP1Subject(
+        Map<String, dynamic>.from(raw),
+      ).item;
+      if (parsed.nsfw || parsed.id <= 0) continue;
+      if (seen.add(parsed.id)) items.add(parsed);
+    }
+    return (items: items, total: total, consumed: rawList.length);
   }
 
   Future<Map<String, dynamic>> _postJson(
@@ -3224,9 +3227,8 @@ class BangumiDiscoveryService {
 
     Object? lastError;
     for (var attempt = 0; attempt < 2; attempt++) {
-      final client = HttpClient()..connectionTimeout = _timeout;
       try {
-        final req = await client.postUrl(uri).timeout(_timeout);
+        final req = await _sharedClient.postUrl(uri).timeout(_timeout);
         _applyHeaders(req, uri.toString(), mirror);
         req.headers.contentType = ContentType.json;
         req.contentLength = payload.length;
@@ -3263,8 +3265,6 @@ class BangumiDiscoveryService {
       } on SocketException catch (e) {
         lastError = e;
         if (attempt == 1) rethrow;
-      } finally {
-        client.close(force: true);
       }
     }
     throw lastError ?? TimeoutException('请求超时', _timeout);
@@ -3283,8 +3283,11 @@ class BangumiDiscoveryService {
       if (cancelToken?.isCancelled ?? false) {
         throw const BangumiCancelledException();
       }
-      final client = HttpClient()..connectionTimeout = _timeout;
-      cancelToken?.attach(client);
+      final ownsClient = cancelToken != null;
+      final client = ownsClient
+          ? (HttpClient()..connectionTimeout = _timeout)
+          : _sharedClient;
+      if (ownsClient) cancelToken.attach(client);
       try {
         final req = await client.getUrl(uri).timeout(_timeout);
         _applyHeaders(req, uri.toString(), mirror);
@@ -3337,8 +3340,10 @@ class BangumiDiscoveryService {
         }
         rethrow;
       } finally {
-        cancelToken?.detach(client);
-        client.close(force: true);
+        if (ownsClient) {
+          cancelToken.detach(client);
+          client.close(force: true);
+        }
       }
     }
     throw lastError ?? TimeoutException('请求超时', _timeout);
@@ -3362,8 +3367,11 @@ class BangumiDiscoveryService {
       if (cancelToken?.isCancelled ?? false) {
         throw const BangumiCancelledException();
       }
-      final client = HttpClient()..connectionTimeout = _timeout;
-      cancelToken?.attach(client);
+      final ownsClient = cancelToken != null;
+      final client = ownsClient
+          ? (HttpClient()..connectionTimeout = _timeout)
+          : _sharedClient;
+      if (ownsClient) cancelToken.attach(client);
       try {
         final req = await client.getUrl(uri).timeout(_timeout);
         _applyHeaders(req, uri.toString(), mirror);
@@ -3416,8 +3424,10 @@ class BangumiDiscoveryService {
         }
         rethrow;
       } finally {
-        cancelToken?.detach(client);
-        client.close(force: true);
+        if (ownsClient) {
+          cancelToken.detach(client);
+          client.close(force: true);
+        }
       }
     }
     throw lastError ?? TimeoutException('请求超时', _timeout);
