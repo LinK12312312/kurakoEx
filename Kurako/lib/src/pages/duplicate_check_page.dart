@@ -262,12 +262,14 @@ class _DuplicateGroupTile extends StatelessWidget {
 }
 
 IconData _sourceIcon(String sourceType) => switch (sourceType) {
+  'cloud115' => Icons.cloud_done_outlined,
   'smb' => Icons.dns_outlined,
   'webdav' => Icons.cloud_outlined,
   _ => Icons.folder_outlined,
 };
 
 String _sourceLabel(String sourceType) => switch (sourceType) {
+  'cloud115' => '115 直连',
   'smb' => 'SMB',
   'webdav' => 'WebDAV',
   'saf' => 'Android 文件夹',

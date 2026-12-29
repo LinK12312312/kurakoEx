@@ -2,12 +2,148 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../rust/models.dart';
 import 'bangumi_credentials.dart';
 import 'bangumi_mirror.dart';
+
+DateTime? _parseFlexDate(String? raw) {
+  final clean = (raw ?? '').trim();
+  if (clean.isEmpty) return null;
+  final m = RegExp(r'(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})').firstMatch(clean);
+  if (m == null) return null;
+  final y = int.tryParse(m.group(1)!);
+  final mo = int.tryParse(m.group(2)!);
+  final d = int.tryParse(m.group(3)!);
+  if (y == null || mo == null || d == null || mo < 1 || mo > 12 || d < 1 || d > 31) {
+    return null;
+  }
+  return DateTime(y, mo, d);
+}
+
+String _formatIsoDate(DateTime dt) =>
+    '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+
+String extractEndDateFromInfobox(Object? infobox) {
+  if (infobox is! List) return '';
+  for (final raw in infobox) {
+    if (raw is! Map) continue;
+    final key = (raw['key'] as String? ?? '').trim();
+    if (key == '放送结束' || key == '播出结束' || key == '结束日期') {
+      final val = raw['value']?.toString() ?? '';
+      final parsed = _parseFlexDate(val);
+      if (parsed != null) return _formatIsoDate(parsed);
+    }
+  }
+  return '';
+}
+
+({String status, String? endDate})? analyzeEpisodesAiringStatus({
+  required List<Map<String, dynamic>> episodes,
+  required int expectedEps,
+  DateTime? now,
+}) {
+  final mainEps = episodes.where((e) {
+    final t = (e['type'] as num?)?.toInt();
+    return t == null || t == 0;
+  }).toList();
+  if (mainEps.isEmpty) return null;
+
+  final ref = now ?? DateTime.now();
+  final today = DateTime(ref.year, ref.month, ref.day);
+  DateTime? latest;
+  var hasFutureOrUndated = false;
+
+  for (final ep in mainEps) {
+    final d = _parseFlexDate(ep['airdate']?.toString());
+    if (d == null || !d.isBefore(today)) {
+      hasFutureOrUndated = true;
+    }
+    if (d != null && (latest == null || d.isAfter(latest))) {
+      latest = d;
+    }
+  }
+
+  final latestStr = latest != null ? _formatIsoDate(latest) : null;
+  if (hasFutureOrUndated) {
+    return (status: '连载中', endDate: latestStr);
+  }
+  if (latest != null &&
+      ((expectedEps <= 0 || mainEps.length >= expectedEps) ||
+          today.difference(latest).inDays >= 14)) {
+    return (status: '已完结', endDate: latestStr);
+  }
+  return null;
+}
+
+/// Auto-estimates airing status ('未开播' | '连载中' | '已完结') from airDate + eps,
+/// enhanced by optional explicit [endDate] and verified episode-table cache.
+String estimateAnimeAiringStatus({
+  required String? airDate,
+  required int? eps,
+  String? endDate,
+  int? subjectId,
+  DateTime? now,
+}) {
+  final ref = now ?? DateTime.now();
+  final today = DateTime(ref.year, ref.month, ref.day);
+
+  // Layer 1 & 2: Check explicit infobox endDate or verified episode-table cache.
+  final explicitEnd = _parseFlexDate(endDate);
+  if (explicitEnd != null && today.isAfter(explicitEnd)) {
+    return '已完结';
+  }
+  if (subjectId != null && subjectId > 0) {
+    final verified = BangumiDiscoveryService.instance.peekVerifiedAiring(
+      subjectId,
+    );
+    if (verified != null) {
+      if (verified.status == '已完结') {
+        final vEnd = _parseFlexDate(verified.endDate);
+        if (vEnd == null || today.isAfter(vEnd)) return '已完结';
+      } else if (verified.status == '连载中') {
+        return '连载中';
+      }
+    }
+  }
+
+  final parsed = _parseFlexDate(airDate);
+  final totalEps = eps ?? 0;
+  if (parsed == null) {
+    return totalEps > 0 ? '已完结' : '连载中';
+  }
+  final start = DateTime(parsed.year, parsed.month, parsed.day);
+  if (start.isAfter(today)) {
+    return '未开播';
+  }
+  final totalWeeks = totalEps > 0 ? totalEps : 12;
+  final estimatedEnd = start.add(Duration(days: (totalWeeks - 1) * 7 + 3));
+  if (today.isAfter(estimatedEnd)) {
+    return '已完结';
+  }
+  return '连载中';
+}
+
+bool isAnimeAiringOrUpcoming({
+  required String? airDate,
+  required int? eps,
+  String? endDate,
+  int? subjectId,
+  DateTime? now,
+}) {
+  final status = estimateAnimeAiringStatus(
+    airDate: airDate,
+    eps: eps,
+    endDate: endDate,
+    subjectId: subjectId,
+    now: now,
+  );
+  return status == '连载中' || status == '未开播';
+}
 
 class DiscoveryAnimeItem {
   const DiscoveryAnimeItem({
@@ -21,6 +157,7 @@ class DiscoveryAnimeItem {
     required this.ratingTotal,
     required this.doingCount,
     required this.coverUrl,
+    this.endDate = '',
     this.nsfw = false,
   });
 
@@ -34,6 +171,7 @@ class DiscoveryAnimeItem {
   final int ratingTotal;
   final int doingCount;
   final String coverUrl;
+  final String endDate;
   final bool nsfw;
 
   String get displayTitle {
@@ -43,24 +181,13 @@ class DiscoveryAnimeItem {
   }
 
   /// Auto-estimates airing status ('未开播' | '连载中' | '已完结') from airDate + eps.
-  String estimateAiringStatus(DateTime now) {
-    final parsed = _parseAirDate(airDate);
-    if (parsed == null) {
-      return eps > 0 ? '已完结' : '连载中';
-    }
-    final today = DateTime(now.year, now.month, now.day);
-    final start = DateTime(parsed.year, parsed.month, parsed.day);
-    if (start.isAfter(today)) {
-      return '未开播';
-    }
-    final totalWeeks = eps > 0 ? eps : 12;
-    // Assume weekly episodes: episode 1 airs on start, final episode on start + (totalWeeks - 1) * 7 days.
-    final estimatedEnd = start.add(Duration(days: (totalWeeks - 1) * 7 + 3));
-    if (today.isAfter(estimatedEnd)) {
-      return '已完结';
-    }
-    return '连载中';
-  }
+  String estimateAiringStatus(DateTime now) => estimateAnimeAiringStatus(
+    airDate: airDate,
+    eps: eps,
+    endDate: endDate,
+    subjectId: id,
+    now: now,
+  );
 
   String formattedMetaLine(DateTime now) {
     final scoreStr = (rating != null && rating! > 0)
@@ -107,6 +234,7 @@ class DiscoveryAnimeItem {
     'rating_total': ratingTotal,
     'doing_count': doingCount,
     'cover_url': coverUrl,
+    if (endDate.isNotEmpty) 'end_date': endDate,
     'nsfw': nsfw,
   };
 
@@ -122,6 +250,7 @@ class DiscoveryAnimeItem {
       ratingTotal: (json['rating_total'] as num?)?.toInt() ?? 0,
       doingCount: (json['doing_count'] as num?)?.toInt() ?? 0,
       coverUrl: _normalizeTo800Cover((json['cover_url'] as String? ?? '').trim()),
+      endDate: (json['end_date'] as String? ?? '').trim(),
       nsfw: json['nsfw'] as bool? ?? false,
     );
   }
@@ -147,9 +276,12 @@ class DiscoveryAnimeItem {
     final nameCn = (json['name_cn'] as String? ?? '').trim();
     final airDate =
         (json['date'] as String? ?? json['air_date'] as String? ?? '').trim();
-    final eps = (json['total_episodes'] as num?)?.toInt() ??
-        (json['eps'] as num?)?.toInt() ??
-        0;
+    // Prefer main episode count `eps` over `total_episodes` (which includes
+    // SPs/PVs and can inflate estimated airing windows by several weeks).
+    final mainEps = (json['eps'] as num?)?.toInt() ?? 0;
+    final totalEpsFallback = (json['total_episodes'] as num?)?.toInt() ?? 0;
+    final eps = mainEps > 0 ? mainEps : totalEpsFallback;
+    final endDate = extractEndDateFromInfobox(json['infobox']);
 
     final ratingMap = json['rating'] as Map<String, dynamic>?;
     final score = (ratingMap?['score'] as num?)?.toDouble();
@@ -173,6 +305,7 @@ class DiscoveryAnimeItem {
       ratingTotal: total,
       doingCount: doing,
       coverUrl: cover,
+      endDate: endDate,
       nsfw: json['nsfw'] as bool? ?? false,
     );
   }
@@ -308,6 +441,17 @@ class BangumiCancelledException implements Exception {
 
   @override
   String toString() => '请求已取消';
+}
+
+class BangumiAuthRequiredException implements Exception {
+  const BangumiAuthRequiredException([
+    this.message = '需要登录 Bangumi 账号后才能使用此功能',
+  ]);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }
 
 /// Returns `true` if [raw] is a reusable general anime genre/theme/format tag
@@ -1267,10 +1411,13 @@ class BangumiDiscoveryService {
   static final BangumiDiscoveryService instance = BangumiDiscoveryService._();
   static const Duration _timeout = Duration(seconds: 10);
   static const Duration _p1SearchTimeout = Duration(seconds: 7);
+  static const Duration _officialFastTimeout = Duration(seconds: 8);
+  static const String _officialApiOrigin = 'https://api.bgm.tv';
+  static const String _officialP1Origin = 'https://next.bgm.tv';
+  static const String _mirrorP1Origin = 'https://next.bgm.lat';
   static const int _searchCacheTtlMs = 10 * 60 * 1000;
   static const int _searchCacheMaxEntries = 60;
-  final SecureStorageBangumiCredentialStore _creds =
-      SecureStorageBangumiCredentialStore();
+  final BangumiCredentialStore _creds = createPlatformCredentialStore();
 
   /// Persistent Keep-Alive client shared by non-cancellable API requests so
   /// sequential pages & metadata fetches reuse TLS connections instead of
@@ -1281,7 +1428,188 @@ class BangumiDiscoveryService {
     ..maxConnectionsPerHost = 6;
 
   String? _cachedUsername;
+  String? _cachedUsernameToken;
+  DateTime? _officialApiDegradedUntil;
   Future<void> _cacheWriteQueue = Future.value();
+
+  bool get _isOfficialApiDegraded =>
+      _officialApiDegradedUntil != null &&
+      DateTime.now().isBefore(_officialApiDegradedUntil!);
+
+  void _markOfficialApiDegraded() {
+    _officialApiDegradedUntil = DateTime.now().add(const Duration(minutes: 5));
+  }
+
+  void _clearOfficialApiDegraded() {
+    _officialApiDegradedUntil = null;
+  }
+
+  /// Notifies Home / Detail listeners when episode-table airing verification
+  /// resolves a subject as finished (or updated).
+  final ValueNotifier<int> airingStatusRevision = ValueNotifier<int>(0);
+  final Map<int, ({String status, String? endDate, int checkedAtMs})>
+  _verifiedAiringCache = {};
+  final Set<int> _verifyingAiringIds = {};
+  bool _verifiedAiringLoaded = false;
+
+  ({String status, String? endDate})? peekVerifiedAiring(int subjectId) {
+    final entry = _verifiedAiringCache[subjectId];
+    if (entry == null) return null;
+    final ageMs = DateTime.now().millisecondsSinceEpoch - entry.checkedAtMs;
+    final ttlMs = entry.status == '已完结'
+        ? const Duration(days: 7).inMilliseconds
+        : const Duration(hours: 12).inMilliseconds;
+    if (ageMs > ttlMs) return null;
+    return (status: entry.status, endDate: entry.endDate);
+  }
+
+  Future<File> _airingVerifyCacheFile() async {
+    final dir = await getApplicationSupportDirectory();
+    await dir.create(recursive: true);
+    return File(p.join(dir.path, 'bangumi_airing_verify_v1.json'));
+  }
+
+  Future<void> loadVerifiedAiringCache() async {
+    if (_verifiedAiringLoaded) return;
+    try {
+      final file = await _airingVerifyCacheFile();
+      if (await file.exists()) {
+        final decoded = jsonDecode(await file.readAsString());
+        if (decoded is Map) {
+          for (final entry in decoded.entries) {
+            final id = int.tryParse(entry.key.toString());
+            final val = entry.value;
+            if (id == null || val is! Map) continue;
+            final status = (val['status']?.toString() ?? '').trim();
+            final checkedAtMs = (val['checkedAtMs'] as num?)?.toInt() ?? 0;
+            if (status.isEmpty || checkedAtMs <= 0) continue;
+            _verifiedAiringCache[id] = (
+              status: status,
+              endDate: val['endDate']?.toString(),
+              checkedAtMs: checkedAtMs,
+            );
+          }
+        }
+      }
+    } catch (_) {}
+    _verifiedAiringLoaded = true;
+    if (_verifiedAiringCache.isNotEmpty) {
+      airingStatusRevision.value++;
+    }
+  }
+
+  Future<void> _saveVerifiedAiringCache() async {
+    try {
+      final file = await _airingVerifyCacheFile();
+      final payload = {
+        for (final e in _verifiedAiringCache.entries)
+          '${e.key}': {
+            'status': e.value.status,
+            if (e.value.endDate != null) 'endDate': e.value.endDate,
+            'checkedAtMs': e.value.checkedAtMs,
+          },
+      };
+      await file.writeAsString(jsonEncode(payload));
+    } catch (_) {}
+  }
+
+  Future<({String status, String? endDate})?> verifySubjectAiringStatus(
+    int subjectId, {
+    int expectedEps = 0,
+    bool force = false,
+  }) async {
+    if (subjectId <= 0) return null;
+    await loadVerifiedAiringCache();
+    if (!force) {
+      final cached = peekVerifiedAiring(subjectId);
+      if (cached != null) return cached;
+    }
+    if (!_verifyingAiringIds.add(subjectId)) return null;
+    try {
+      final json = await _getJsonMap(
+        '/v0/episodes?subject_id=$subjectId&type=0&limit=100',
+      );
+      final rawList = json['data'];
+      if (rawList is! List) return null;
+      final epsList = [
+        for (final it in rawList)
+          if (it is Map) Map<String, dynamic>.from(it),
+      ];
+      final res = analyzeEpisodesAiringStatus(
+        episodes: epsList,
+        expectedEps: expectedEps,
+      );
+      if (res == null) return null;
+      _verifiedAiringCache[subjectId] = (
+        status: res.status,
+        endDate: res.endDate,
+        checkedAtMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      airingStatusRevision.value++;
+      unawaited(_saveVerifiedAiringCache());
+      return res;
+    } catch (_) {
+      return null;
+    } finally {
+      _verifyingAiringIds.remove(subjectId);
+    }
+  }
+
+  Future<void> verifyOngoingBatch(
+    List<DiscoveryAnimeItem> items, {
+    int maxConcurrent = 3,
+    int maxChecks = 24,
+  }) async {
+    await loadVerifiedAiringCache();
+    final now = DateTime.now();
+    final targets = <DiscoveryAnimeItem>[];
+    for (final it in items) {
+      if (it.id <= 0) continue;
+      if (peekVerifiedAiring(it.id) != null) continue;
+      if (_verifyingAiringIds.contains(it.id)) continue;
+      if (it.estimateAiringStatus(now) == '连载中') {
+        targets.add(it);
+        if (targets.length >= maxChecks) break;
+      }
+    }
+    if (targets.isEmpty) return;
+
+    for (var i = 0; i < targets.length; i += maxConcurrent) {
+      final batch = targets.skip(i).take(maxConcurrent).toList();
+      await Future.wait(
+        batch.map(
+          (it) => verifySubjectAiringStatus(it.id, expectedEps: it.eps),
+        ),
+      );
+    }
+  }
+
+  /// Reads whichever Bangumi token is currently active — supports both
+  /// one-click OAuth login (`bangumi_token`) and Personal Access Token
+  /// (`BangumiCredentialStore`).
+  Future<String?> _readActiveAuthToken() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final authKind = BangumiAuthKind.fromPersisted(
+        prefs.getString('bangumi_auth_kind'),
+      );
+      if (authKind == BangumiAuthKind.personalAccessToken) {
+        final pat = (await _creds.readPersonalToken() ?? '').trim();
+        if (pat.isNotEmpty) return pat;
+      }
+      final oauth = (prefs.getString('bangumi_token') ?? '').trim();
+      if (oauth.isNotEmpty) return oauth;
+    } catch (_) {}
+    try {
+      final pat = (await _creds.readPersonalToken() ?? '').trim();
+      if (pat.isNotEmpty) return pat;
+    } catch (_) {}
+    return null;
+  }
+
+  /// Returns true when the user has logged into Bangumi via OAuth or a
+  /// Personal Access Token.
+  Future<bool> hasAuthToken() async => (await _readActiveAuthToken()) != null;
 
   final Map<
     String,
@@ -1678,11 +2006,11 @@ class BangumiDiscoveryService {
   }
 
   /// Returns true when the app can query Bangumi NSFW (里) entries:
-  /// requires a personal Access Token and official API (mirror disabled).
+  /// requires a Bangumi login (OAuth or personal Access Token) and official API
+  /// (mirror disabled).
   Future<bool> hasNsfwAuthAvailable() async {
     if (BangumiMirrorService.instance.enabled) return false;
-    final token = (await _creds.readPersonalToken() ?? '').trim();
-    return token.isNotEmpty;
+    return hasAuthToken();
   }
 
   Future<({List<DiscoveryAnimeItem> items, int total, int consumed})>
@@ -1697,6 +2025,31 @@ class BangumiDiscoveryService {
   }) async {
     final cleanKw = keyword.trim();
     final cappedLimit = limit.clamp(1, 20);
+
+    // Community reverse proxy (`api.bgm.lat`) does not expose POST
+    // `/v0/search/subjects` (404), and domestic networks can stall on
+    // `api.bgm.tv`. For public SFW browse without keyword, route via fast
+    // `p1` endpoints when mirror is active or official API is degraded.
+    if (!nsfw &&
+        cleanKw.isEmpty &&
+        (BangumiMirrorService.instance.enabled || _isOfficialApiDegraded)) {
+      final p1Res = await _fetchRecentHotViaP1(
+        sort: sort,
+        windowDays: windowDays,
+        limit: cappedLimit,
+        offset: offset,
+      );
+      if (persistCache && offset == 0) {
+        await saveHotCache(
+          items: p1Res.items,
+          total: p1Res.total,
+          sort: sort,
+          windowDays: windowDays,
+        );
+      }
+      return p1Res;
+    }
+
     final filter = <String, dynamic>{
       'type': const [2],
       'nsfw': nsfw,
@@ -1729,29 +2082,61 @@ class BangumiDiscoveryService {
     final items = <DiscoveryAnimeItem>[];
     final seen = <int>{};
 
-    for (var page = 0; page < maxRawPages; page++) {
-      final json = await _postJson(
-        '/v0/search/subjects?limit=$cappedLimit&offset=$rawOffset',
-        body,
-      );
-      final rawList = json['data'] as List? ?? const [];
-      total = (json['total'] as num?)?.toInt() ?? rawList.length;
-      consumed += rawList.length;
-      rawOffset += rawList.length;
-
-      for (final raw in rawList) {
-        if (raw is! Map) continue;
-        final item = DiscoveryAnimeItem.fromSearchJson(
-          Map<String, dynamic>.from(raw),
+    try {
+      for (var page = 0; page < maxRawPages; page++) {
+        final json = await _postJson(
+          '/v0/search/subjects?limit=$cappedLimit&offset=$rawOffset',
+          body,
+          timeout: !nsfw ? _officialFastTimeout : _timeout,
+          maxAttempts: !nsfw && cleanKw.isEmpty ? 1 : 2,
+          forceOfficial: nsfw,
         );
-        if (nsfw ? !item.nsfw : item.nsfw) continue;
-        if (seen.add(item.id)) items.add(item);
-      }
+        if (!nsfw && !BangumiMirrorService.instance.enabled) {
+          _clearOfficialApiDegraded();
+        }
+        final rawList = json['data'] as List? ?? const [];
+        total = (json['total'] as num?)?.toInt() ?? rawList.length;
+        consumed += rawList.length;
+        rawOffset += rawList.length;
 
-      if (rawList.length < cappedLimit || (total > 0 && rawOffset >= total)) {
-        break;
+        for (final raw in rawList) {
+          if (raw is! Map) continue;
+          final item = DiscoveryAnimeItem.fromSearchJson(
+            Map<String, dynamic>.from(raw),
+          );
+          if (nsfw ? !item.nsfw : item.nsfw) continue;
+          if (seen.add(item.id)) items.add(item);
+        }
+
+        if (rawList.length < cappedLimit || (total > 0 && rawOffset >= total)) {
+          break;
+        }
+        if (items.length >= cappedLimit) break;
       }
-      if (items.length >= cappedLimit) break;
+    } catch (e) {
+      if (!nsfw && cleanKw.isEmpty) {
+        if (e is TimeoutException ||
+            e is SocketException ||
+            e is HandshakeException) {
+          _markOfficialApiDegraded();
+        }
+        final p1Res = await _fetchRecentHotViaP1(
+          sort: sort,
+          windowDays: windowDays,
+          limit: cappedLimit,
+          offset: offset,
+        );
+        if (persistCache && offset == 0) {
+          await saveHotCache(
+            items: p1Res.items,
+            total: p1Res.total,
+            sort: sort,
+            windowDays: windowDays,
+          );
+        }
+        return p1Res;
+      }
+      rethrow;
     }
 
     // Bangumi v0 search often returns empty or misses newly aired / CJK titles;
@@ -1970,6 +2355,36 @@ class BangumiDiscoveryService {
         );
       }
 
+      // In mirror mode (where `api.bgm.lat` does not expose POST
+      // `/v0/search/subjects`), go straight to mirror-compatible endpoints.
+      if (!nsfw && BangumiMirrorService.instance.enabled) {
+        final fallback = await _searchFallbackViaMirrorOrP1(
+          keyword: cleanKw,
+          tags: effectiveTags,
+          years: cleanYears,
+          dateStart: dateStart,
+          dateEnd: dateEnd,
+          sort: effectiveSort,
+          minRating: minRating,
+          rankedOnly: rankedOnly,
+          limit: cappedLimit,
+          offset: offset,
+        );
+        _putSearchCache(
+          cacheKey,
+          items: fallback.items,
+          total: fallback.total,
+          consumed: fallback.consumed,
+          mergedMultiYear: false,
+        );
+        return (
+          items: fallback.items,
+          total: fallback.total,
+          consumed: fallback.consumed,
+          mergedMultiYear: false,
+        );
+      }
+
       // Fast primary path: Bangumi `next.bgm.tv/p1/search/subjects` (~0.4s)
       // for SFW direct queries using fields cleanly supported by p1;
       // automatically falls back to `api.bgm.tv/v0/search/subjects` on any
@@ -1982,6 +2397,7 @@ class BangumiDiscoveryService {
       final canUseP1 =
           !nsfw &&
           !BangumiMirrorService.instance.enabled &&
+          !_isOfficialApiDegraded &&
           !hasAnyDate &&
           ratingIsWhole;
 
@@ -2051,29 +2467,69 @@ class BangumiDiscoveryService {
       final items = <DiscoveryAnimeItem>[];
       final seen = <int>{};
 
-      for (var page = 0; page < maxRawPages; page++) {
-        final json = await _postJson(
-          '/v0/search/subjects?limit=$cappedLimit&offset=$rawOffset',
-          body,
-        );
-        final rawList = json['data'] as List? ?? const [];
-        total = (json['total'] as num?)?.toInt() ?? rawList.length;
-        consumed += rawList.length;
-        rawOffset += rawList.length;
-
-        for (final raw in rawList) {
-          if (raw is! Map) continue;
-          final item = DiscoveryAnimeItem.fromSearchJson(
-            Map<String, dynamic>.from(raw),
+      try {
+        for (var page = 0; page < maxRawPages; page++) {
+          final json = await _postJson(
+            '/v0/search/subjects?limit=$cappedLimit&offset=$rawOffset',
+            body,
+            timeout: !nsfw ? _officialFastTimeout : _timeout,
+            maxAttempts: !nsfw ? 1 : 2,
+            forceOfficial: nsfw,
           );
-          if (nsfw ? !item.nsfw : item.nsfw) continue;
-          if (seen.add(item.id)) items.add(item);
-        }
+          final rawList = json['data'] as List? ?? const [];
+          total = (json['total'] as num?)?.toInt() ?? rawList.length;
+          consumed += rawList.length;
+          rawOffset += rawList.length;
 
-        if (rawList.length < cappedLimit || (total > 0 && rawOffset >= total)) {
-          break;
+          for (final raw in rawList) {
+            if (raw is! Map) continue;
+            final item = DiscoveryAnimeItem.fromSearchJson(
+              Map<String, dynamic>.from(raw),
+            );
+            if (nsfw ? !item.nsfw : item.nsfw) continue;
+            if (seen.add(item.id)) items.add(item);
+          }
+
+          if (rawList.length < cappedLimit ||
+              (total > 0 && rawOffset >= total)) {
+            break;
+          }
+          if (items.length >= cappedLimit) break;
         }
-        if (items.length >= cappedLimit) break;
+      } catch (e) {
+        if (!nsfw) {
+          if (e is TimeoutException ||
+              e is SocketException ||
+              e is HandshakeException) {
+            _markOfficialApiDegraded();
+          }
+          final fallback = await _searchFallbackViaMirrorOrP1(
+            keyword: cleanKw,
+            tags: effectiveTags,
+            years: cleanYears,
+            dateStart: dateStart,
+            dateEnd: dateEnd,
+            sort: effectiveSort,
+            minRating: minRating,
+            rankedOnly: rankedOnly,
+            limit: cappedLimit,
+            offset: offset,
+          );
+          _putSearchCache(
+            cacheKey,
+            items: fallback.items,
+            total: fallback.total,
+            consumed: fallback.consumed,
+            mergedMultiYear: false,
+          );
+          return (
+            items: fallback.items,
+            total: fallback.total,
+            consumed: fallback.consumed,
+            mergedMultiYear: false,
+          );
+        }
+        rethrow;
       }
 
       if (!nsfw &&
@@ -2172,27 +2628,69 @@ class BangumiDiscoveryService {
   Future<Map<int, List<DiscoveryAnimeItem>>> fetchCalendar({
     bool persistCache = true,
   }) async {
-    final raw = await _getJsonList('/calendar');
     final map = <int, List<DiscoveryAnimeItem>>{
       for (var d = 1; d <= 7; d++) d: <DiscoveryAnimeItem>[],
     };
 
-    for (final bucket in raw) {
-      if (bucket is! Map) continue;
-      final weekdayMap = bucket['weekday'] as Map?;
-      final weekdayId = (weekdayMap?['id'] as num?)?.toInt() ?? 0;
-      if (weekdayId < 1 || weekdayId > 7) continue;
-      final itemsRaw = bucket['items'] as List? ?? const [];
-      final list = <DiscoveryAnimeItem>[
-        for (final item in itemsRaw)
-          if (item is Map)
-            DiscoveryAnimeItem.fromCalendarJson(
-              Map<String, dynamic>.from(item),
-              weekdayFallback: weekdayId,
+    var loadedFromP1 = false;
+    try {
+      final p1 = await _getP1JsonMap('/p1/calendar', timeout: _p1SearchTimeout);
+      var parsedCount = 0;
+      for (var d = 1; d <= 7; d++) {
+        final rows = p1['$d'] as List? ?? const [];
+        final list = <DiscoveryAnimeItem>[];
+        for (final row in rows) {
+          if (row is! Map) continue;
+          final rawSubject = row['subject'];
+          if (rawSubject is! Map) continue;
+          final base = BangumiPersonCastItem.fromP1Subject(
+            Map<String, dynamic>.from(rawSubject),
+          ).item;
+          if (base.id <= 0 || base.nsfw) continue;
+          list.add(
+            DiscoveryAnimeItem(
+              id: base.id,
+              name: base.name,
+              nameCn: base.nameCn,
+              airDate: base.airDate,
+              airWeekday: d,
+              eps: base.eps,
+              rating: base.rating,
+              ratingTotal: base.ratingTotal,
+              doingCount: base.doingCount,
+              coverUrl: base.coverUrl,
+              nsfw: base.nsfw,
             ),
-      ];
-      list.sort(DiscoveryAnimeItem.compareSeasonal);
-      map[weekdayId] = list;
+          );
+          parsedCount++;
+        }
+        list.sort(DiscoveryAnimeItem.compareSeasonal);
+        map[d] = list;
+      }
+      loadedFromP1 = parsedCount > 0;
+    } catch (_) {
+      loadedFromP1 = false;
+    }
+
+    if (!loadedFromP1) {
+      final raw = await _getJsonList('/calendar');
+      for (final bucket in raw) {
+        if (bucket is! Map) continue;
+        final weekdayMap = bucket['weekday'] as Map?;
+        final weekdayId = (weekdayMap?['id'] as num?)?.toInt() ?? 0;
+        if (weekdayId < 1 || weekdayId > 7) continue;
+        final itemsRaw = bucket['items'] as List? ?? const [];
+        final list = <DiscoveryAnimeItem>[
+          for (final item in itemsRaw)
+            if (item is Map)
+              DiscoveryAnimeItem.fromCalendarJson(
+                Map<String, dynamic>.from(item),
+                weekdayFallback: weekdayId,
+              ),
+        ];
+        list.sort(DiscoveryAnimeItem.compareSeasonal);
+        map[weekdayId] = list;
+      }
     }
 
     if (persistCache) {
@@ -2213,6 +2711,192 @@ class BangumiDiscoveryService {
     return map;
   }
 
+  /// Browse hot / ranked anime via Bangumi `p1` GET endpoints, which work
+  /// cleanly across both official `next.bgm.tv` (~0.45s) and community reverse
+  /// proxy `next.bgm.lat` (~1.4s) without needing POST `/v0/search/subjects`.
+  Future<({List<DiscoveryAnimeItem> items, int total, int consumed})>
+  _fetchRecentHotViaP1({
+    required String sort,
+    required int windowDays,
+    required int limit,
+    required int offset,
+  }) async {
+    final items = <DiscoveryAnimeItem>[];
+    final seen = <int>{};
+    if (sort == 'heat') {
+      final json = await _getP1JsonMap(
+        '/p1/trending/subjects?type=2&limit=$limit&offset=$offset',
+        timeout: _p1SearchTimeout,
+      );
+      final rawList = json['data'] as List? ?? const [];
+      final total = (json['total'] as num?)?.toInt() ?? rawList.length;
+      for (final row in rawList) {
+        if (row is! Map) continue;
+        final rawSub = row['subject'] is Map ? row['subject'] as Map : row;
+        final item = BangumiPersonCastItem.fromP1Subject(
+          Map<String, dynamic>.from(rawSub),
+        ).item;
+        if (item.id <= 0 || item.nsfw) continue;
+        if (seen.add(item.id)) items.add(item);
+      }
+      return (items: items, total: total, consumed: rawList.length);
+    }
+
+    const p1PageSize = 24;
+    final page = (offset ~/ p1PageSize) + 1;
+    final now = DateTime.now();
+    final yearParam = (windowDays > 0 && windowDays <= 365)
+        ? '&year=${now.year}'
+        : '';
+    final json = await _getP1JsonMap(
+      '/p1/subjects?type=2&sort=rank$yearParam&page=$page',
+      timeout: _p1SearchTimeout,
+    );
+    final rawList = json['data'] as List? ?? const [];
+    final totalPages = (json['total'] as num?)?.toInt() ?? 1;
+    final total = totalPages > 0 ? totalPages * p1PageSize : rawList.length;
+    for (final raw in rawList) {
+      if (raw is! Map) continue;
+      final item = BangumiPersonCastItem.fromP1Subject(
+        Map<String, dynamic>.from(raw),
+      ).item;
+      if (item.id <= 0 || item.nsfw) continue;
+      if (seen.add(item.id)) items.add(item);
+    }
+    if (sort == 'score') {
+      items.sort((a, b) => (b.rating ?? 0).compareTo(a.rating ?? 0));
+    }
+    return (items: items, total: total, consumed: rawList.length);
+  }
+
+  /// Mirror- & domestic-resilient fallback for `searchSubjects` when POST
+  /// `/v0/search/subjects` is unavailable (e.g. `api.bgm.lat` returns 404 or
+  /// official `api.bgm.tv` times out).
+  Future<({List<DiscoveryAnimeItem> items, int total, int consumed})>
+  _searchFallbackViaMirrorOrP1({
+    required String keyword,
+    required List<String> tags,
+    required List<int> years,
+    String? dateStart,
+    String? dateEnd,
+    required String sort,
+    double? minRating,
+    required bool rankedOnly,
+    required int limit,
+    required int offset,
+  }) async {
+    if (keyword.isNotEmpty) {
+      if (offset > 0) {
+        return (items: const <DiscoveryAnimeItem>[], total: 0, consumed: 0);
+      }
+      final rawItems = await _searchLegacy(keyword, maxResults: 25);
+      final filtered = _filterLocalSearchItems(
+        rawItems,
+        years: years,
+        dateStart: dateStart,
+        dateEnd: dateEnd,
+        minRating: minRating,
+        sort: sort,
+      );
+      return (
+        items: filtered,
+        total: filtered.length,
+        consumed: filtered.length,
+      );
+    }
+
+    const p1PageSize = 24;
+    final page = (offset ~/ p1PageSize) + 1;
+    final browseSort = switch (sort) {
+      'rank' || 'score' => 'rank',
+      _ => 'trends',
+    };
+    int? year;
+    if (years.length == 1) {
+      year = years.first;
+    } else if (dateStart != null &&
+        dateEnd != null &&
+        dateStart.length >= 4 &&
+        dateEnd.length >= 4 &&
+        dateStart.substring(0, 4) == dateEnd.substring(0, 4)) {
+      year = int.tryParse(dateStart.substring(0, 4));
+    }
+    final yearParam = year != null ? '&year=$year' : '';
+    final json = await _getP1JsonMap(
+      '/p1/subjects?type=2&sort=$browseSort$yearParam&page=$page',
+      timeout: _p1SearchTimeout,
+    );
+    final rawList = json['data'] as List? ?? const [];
+    final totalPages = (json['total'] as num?)?.toInt() ?? 1;
+    final total = totalPages > 0 ? totalPages * p1PageSize : rawList.length;
+    final parsed = <BangumiPersonCastItem>[];
+    for (final raw in rawList) {
+      if (raw is! Map) continue;
+      final p = BangumiPersonCastItem.fromP1Subject(
+        Map<String, dynamic>.from(raw),
+      );
+      if (p.item.id <= 0 || p.item.nsfw) continue;
+      if (tags.isNotEmpty) {
+        final lowerMeta = p.metaTags.map((t) => t.toLowerCase()).toSet();
+        final allMatch = tags.every(
+          (t) =>
+              lowerMeta.contains(t.toLowerCase()) ||
+              p.item.displayTitle.toLowerCase().contains(t.toLowerCase()),
+        );
+        if (!allMatch) continue;
+      }
+      parsed.add(p);
+    }
+    final filtered = _filterLocalSearchItems(
+      parsed.map((e) => e.item).toList(),
+      years: years,
+      dateStart: dateStart,
+      dateEnd: dateEnd,
+      minRating: minRating,
+      sort: sort,
+    );
+    return (items: filtered, total: total, consumed: rawList.length);
+  }
+
+  List<DiscoveryAnimeItem> _filterLocalSearchItems(
+    List<DiscoveryAnimeItem> source, {
+    required List<int> years,
+    String? dateStart,
+    String? dateEnd,
+    double? minRating,
+    required String sort,
+  }) {
+    final seen = <int>{};
+    final out = <DiscoveryAnimeItem>[];
+    for (final it in source) {
+      if (it.nsfw || !seen.add(it.id)) continue;
+      if (minRating != null && minRating > 0 && (it.rating ?? 0) < minRating) {
+        continue;
+      }
+      if (years.isNotEmpty && it.airDate.length >= 4) {
+        final y = int.tryParse(it.airDate.substring(0, 4));
+        if (y != null && !years.contains(y)) continue;
+      }
+      if (dateStart != null &&
+          dateStart.isNotEmpty &&
+          it.airDate.isNotEmpty &&
+          it.airDate.compareTo(dateStart) < 0) {
+        continue;
+      }
+      if (dateEnd != null &&
+          dateEnd.isNotEmpty &&
+          it.airDate.isNotEmpty &&
+          it.airDate.compareTo(dateEnd) > 0) {
+        continue;
+      }
+      out.add(it);
+    }
+    if (sort == 'score' || sort == 'rank') {
+      out.sort((a, b) => (b.rating ?? 0).compareTo(a.rating ?? 0));
+    }
+    return out;
+  }
+
   Future<List<DiscoveryAnimeItem>> _searchLegacy(
     String keyword, {
     int maxResults = 25,
@@ -2230,23 +2914,35 @@ class BangumiDiscoveryService {
   }
 
   /// Syncs the user's Bangumi anime collection statuses (`1:想看`, `2:看过`, `3:在看`).
-  /// Politely capped and cached to avoid hitting Bangumi rate limits.
+  /// Supports both OAuth login and Personal Access Token. Never sends credentials
+  /// to a reverse-proxy mirror.
   Future<Map<int, int>?> fetchUserCollections() async {
-    final mirror = BangumiMirrorService.instance;
-    if (mirror.enabled) {
-      // Do not send personal token to a mirror from this lightweight discovery helper.
-      return null;
+    final token = await _readActiveAuthToken();
+    if (token == null || token.isEmpty) return null;
+
+    if (_cachedUsernameToken != token) {
+      _cachedUsername = null;
+      _cachedUsernameToken = token;
     }
-    final token = (await _creds.readPersonalToken() ?? '').trim();
-    if (token.isEmpty) return null;
 
     var username = _cachedUsername;
     if (username == null || username.isEmpty) {
-      final me = await _getJsonMap('/v0/me', bearerToken: token);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final savedUser = (prefs.getString('bangumi_username') ?? '').trim();
+        if (savedUser.isNotEmpty) username = savedUser;
+      } catch (_) {}
+    }
+    if (username == null || username.isEmpty) {
+      final me = await _getJsonMap(
+        '/v0/me',
+        bearerToken: token,
+        forceOfficial: true,
+      );
       username = (me['username'] as String? ?? '').trim();
       if (username.isEmpty) return null;
-      _cachedUsername = username;
     }
+    _cachedUsername = username;
 
     final collections = <int, int>{};
     const limit = 50;
@@ -2258,6 +2954,7 @@ class BangumiDiscoveryService {
       final json = await _getJsonMap(
         '/v0/users/$encodedUser/collections?subject_type=2&limit=$limit&offset=$offset',
         bearerToken: token,
+        forceOfficial: true,
       );
       final data = json['data'] as List? ?? const [];
       final total = (json['total'] as num?)?.toInt() ?? 0;
@@ -2325,29 +3022,26 @@ class BangumiDiscoveryService {
     final mirror = BangumiMirrorService.instance;
     Anime? anime;
 
-    if (!mirror.enabled) {
-      try {
-        final p1 = await _getExternalJsonMap(
-          'https://next.bgm.tv/p1/subjects/$subjectId',
-          timeout: _p1SearchTimeout,
-          cancelToken: cancelToken,
-        );
-        anime = _animeFromP1Detail(p1, subjectId: subjectId, collection: collection);
-      } on BangumiCancelledException {
-        rethrow;
-      } catch (_) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
-        // Fall through to official v0 endpoint (also handles NSFW with token).
+    try {
+      final p1 = await _getP1JsonMap(
+        '/p1/subjects/$subjectId',
+        timeout: _p1SearchTimeout,
+        cancelToken: cancelToken,
+      );
+      anime = _animeFromP1Detail(p1, subjectId: subjectId, collection: collection);
+    } on BangumiCancelledException {
+      rethrow;
+    } catch (_) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const BangumiCancelledException();
       }
+      // Fall through to v0 endpoint (also handles NSFW with token).
     }
 
     if (anime == null) {
       String? token;
       if (!mirror.enabled) {
-        final raw = (await _creds.readPersonalToken() ?? '').trim();
-        if (raw.isNotEmpty) token = raw;
+        token = await _readActiveAuthToken();
       }
       final json = await _getJsonMap(
         '/v0/subjects/$subjectId',
@@ -2599,25 +3293,23 @@ class BangumiDiscoveryService {
     BangumiCancelToken? cancelToken,
   }) async {
     List<BangumiCharacterItem>? list;
-    if (!BangumiMirrorService.instance.enabled) {
-      try {
-        final json = await _getExternalJsonMap(
-          'https://next.bgm.tv/p1/subjects/$subjectId/characters?limit=100&offset=0',
-          timeout: _p1SearchTimeout,
-          cancelToken: cancelToken,
-        );
-        final data = json['data'] as List? ?? const [];
-        list = [
-          for (final item in data)
-            if (item is Map)
-              BangumiCharacterItem.fromP1Json(Map<String, dynamic>.from(item)),
-        ];
-      } on BangumiCancelledException {
-        rethrow;
-      } catch (_) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
+    try {
+      final json = await _getP1JsonMap(
+        '/p1/subjects/$subjectId/characters?limit=100&offset=0',
+        timeout: _p1SearchTimeout,
+        cancelToken: cancelToken,
+      );
+      final data = json['data'] as List? ?? const [];
+      list = [
+        for (final item in data)
+          if (item is Map)
+            BangumiCharacterItem.fromP1Json(Map<String, dynamic>.from(item)),
+      ];
+    } on BangumiCancelledException {
+      rethrow;
+    } catch (_) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const BangumiCancelledException();
       }
     }
 
@@ -2703,25 +3395,23 @@ class BangumiDiscoveryService {
     BangumiCancelToken? cancelToken,
   }) async {
     List<BangumiRelationItem>? list;
-    if (!BangumiMirrorService.instance.enabled) {
-      try {
-        final json = await _getExternalJsonMap(
-          'https://next.bgm.tv/p1/subjects/$subjectId/relations?limit=100&offset=0',
-          timeout: _p1SearchTimeout,
-          cancelToken: cancelToken,
-        );
-        final data = json['data'] as List? ?? const [];
-        list = [
-          for (final item in data)
-            if (item is Map)
-              BangumiRelationItem.fromP1Json(Map<String, dynamic>.from(item)),
-        ];
-      } on BangumiCancelledException {
-        rethrow;
-      } catch (_) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
+    try {
+      final json = await _getP1JsonMap(
+        '/p1/subjects/$subjectId/relations?limit=100&offset=0',
+        timeout: _p1SearchTimeout,
+        cancelToken: cancelToken,
+      );
+      final data = json['data'] as List? ?? const [];
+      list = [
+        for (final item in data)
+          if (item is Map)
+            BangumiRelationItem.fromP1Json(Map<String, dynamic>.from(item)),
+      ];
+    } on BangumiCancelledException {
+      rethrow;
+    } catch (_) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const BangumiCancelledException();
       }
     }
 
@@ -2788,20 +3478,18 @@ class BangumiDiscoveryService {
     }
 
     BangumiCharacterDetail? detail;
-    if (!BangumiMirrorService.instance.enabled) {
-      try {
-        final p1 = await _getExternalJsonMap(
-          'https://next.bgm.tv/p1/characters/$characterId',
-          timeout: _p1SearchTimeout,
-          cancelToken: cancelToken,
-        );
-        detail = BangumiCharacterDetail.fromP1Json(p1);
-      } on BangumiCancelledException {
-        rethrow;
-      } catch (_) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
+    try {
+      final p1 = await _getP1JsonMap(
+        '/p1/characters/$characterId',
+        timeout: _p1SearchTimeout,
+        cancelToken: cancelToken,
+      );
+      detail = BangumiCharacterDetail.fromP1Json(p1);
+    } on BangumiCancelledException {
+      rethrow;
+    } catch (_) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const BangumiCancelledException();
       }
     }
 
@@ -2855,27 +3543,25 @@ class BangumiDiscoveryService {
     }
 
     List<BangumiCharacterSubjectItem>? list;
-    if (!BangumiMirrorService.instance.enabled) {
-      try {
-        final p1 = await _getExternalJsonMap(
-          'https://next.bgm.tv/p1/characters/$characterId/casts?limit=100&offset=0',
-          timeout: _p1SearchTimeout,
-          cancelToken: cancelToken,
-        );
-        final data = p1['data'] as List? ?? const [];
-        list = [
-          for (final item in data)
-            if (item is Map)
-              BangumiCharacterSubjectItem.fromP1Json(
-                Map<String, dynamic>.from(item),
-              ),
-        ];
-      } on BangumiCancelledException {
-        rethrow;
-      } catch (_) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
+    try {
+      final p1 = await _getP1JsonMap(
+        '/p1/characters/$characterId/casts?limit=100&offset=0',
+        timeout: _p1SearchTimeout,
+        cancelToken: cancelToken,
+      );
+      final data = p1['data'] as List? ?? const [];
+      list = [
+        for (final item in data)
+          if (item is Map)
+            BangumiCharacterSubjectItem.fromP1Json(
+              Map<String, dynamic>.from(item),
+            ),
+      ];
+    } on BangumiCancelledException {
+      rethrow;
+    } catch (_) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const BangumiCancelledException();
       }
     }
 
@@ -2947,8 +3633,8 @@ class BangumiDiscoveryService {
     var offset = 0;
 
     for (var page = 0; page < maxPages; page++) {
-      final json = await _getExternalJsonMap(
-        'https://next.bgm.tv/p1/persons/$personId/casts'
+      final json = await _getP1JsonMap(
+        '/p1/persons/$personId/casts'
         '?subjectType=2&limit=$pageSize&offset=$offset',
       );
       final data = json['data'] as List? ?? const [];
@@ -2995,20 +3681,72 @@ class BangumiDiscoveryService {
     return list;
   }
 
+  /// Queries a public, unauthenticated Bangumi `p1` endpoint with automatic
+  /// multi-route failover between `next.bgm.tv` (official, ~0.4s overseas) and
+  /// `next.bgm.lat` (community reverse proxy, ~1.4s domestically).
+  Future<Map<String, dynamic>> _getP1JsonMap(
+    String p1Path, {
+    Duration? timeout,
+    BangumiCancelToken? cancelToken,
+  }) async {
+    final mirrorEnabled = BangumiMirrorService.instance.enabled;
+    final origins = mirrorEnabled
+        ? const [_mirrorP1Origin]
+        : _isOfficialApiDegraded
+        ? const [_mirrorP1Origin, _officialP1Origin]
+        : const [_officialP1Origin, _mirrorP1Origin];
+
+    Object? lastError;
+    for (var i = 0; i < origins.length; i++) {
+      final origin = origins[i];
+      final isOfficial = origin == _officialP1Origin;
+      try {
+        final data = await _getExternalJsonMap(
+          '$origin$p1Path',
+          timeout: timeout ?? _p1SearchTimeout,
+          cancelToken: cancelToken,
+          maxAttempts: origins.length > 1 ? 1 : 2,
+        );
+        if (isOfficial) _clearOfficialApiDegraded();
+        return data;
+      } on BangumiCancelledException {
+        rethrow;
+      } catch (e) {
+        lastError = e;
+        if (isOfficial &&
+            (e is TimeoutException ||
+                e is SocketException ||
+                e is HandshakeException)) {
+          _markOfficialApiDegraded();
+        }
+        // On a definite 404 from the official server, don't retry the same
+        // path on the mirror.
+        if (isOfficial && e is HttpException && e.message.contains('404')) {
+          rethrow;
+        }
+      }
+    }
+    throw lastError ?? TimeoutException('请求超时', timeout ?? _p1SearchTimeout);
+  }
+
   Future<Map<String, dynamic>> _getExternalJsonMap(
     String url, {
     Duration? timeout,
     BangumiCancelToken? cancelToken,
+    int maxAttempts = 2,
   }) async {
     final uri = Uri.parse(url);
     final effectiveTimeout = timeout ?? _timeout;
     Object? lastError;
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
       if (cancelToken?.isCancelled ?? false) {
         throw const BangumiCancelledException();
       }
-      final client = HttpClient()..connectionTimeout = effectiveTimeout;
-      cancelToken?.attach(client);
+      final ownsClient = cancelToken != null;
+      final client = ownsClient
+          ? (HttpClient()..connectionTimeout = effectiveTimeout)
+          : _sharedClient;
+      if (ownsClient) cancelToken.attach(client);
       try {
         final req = await client.getUrl(uri).timeout(effectiveTimeout);
         req.headers.set(HttpHeaders.userAgentHeader, 'Kurako/1.0');
@@ -3021,7 +3759,7 @@ class BangumiDiscoveryService {
         if (cancelToken?.isCancelled ?? false) {
           throw const BangumiCancelledException();
         }
-        if (resp.statusCode >= 500 && attempt == 0) {
+        if (resp.statusCode >= 500 && attempt + 1 < maxAttempts) {
           lastError = HttpException(
             'Bangumi API 错误 (HTTP ${resp.statusCode})',
             uri: uri,
@@ -3046,21 +3784,23 @@ class BangumiDiscoveryService {
           throw const BangumiCancelledException();
         }
         lastError = e;
-        if (attempt == 1) rethrow;
+        if (attempt + 1 >= maxAttempts) rethrow;
       } on SocketException catch (e) {
         if (cancelToken?.isCancelled ?? false) {
           throw const BangumiCancelledException();
         }
         lastError = e;
-        if (attempt == 1) rethrow;
+        if (attempt + 1 >= maxAttempts) rethrow;
       } catch (e) {
         if (cancelToken?.isCancelled ?? false) {
           throw const BangumiCancelledException();
         }
         rethrow;
       } finally {
-        cancelToken?.detach(client);
-        client.close(force: true);
+        if (ownsClient) {
+          cancelToken.detach(client);
+          client.close(force: true);
+        }
       }
     }
     throw lastError ?? TimeoutException('请求超时', effectiveTimeout);
@@ -3068,20 +3808,19 @@ class BangumiDiscoveryService {
 
   /// Updates the user's collection status on Bangumi (`1..5`) and updates the
   /// local discovery cache so badges stay in sync immediately.
+  /// Works with both OAuth login and Personal Access Token, always writing
+  /// directly to official `api.bgm.tv` so credentials never touch a mirror.
   Future<void> updateUserCollection(int subjectId, int collectionType) async {
-    final mirror = BangumiMirrorService.instance;
-    if (mirror.enabled) {
-      throw const HttpException('请先关闭反向代理再同步追番状态');
-    }
-    final token = (await _creds.readPersonalToken() ?? '').trim();
-    if (token.isEmpty) {
-      throw const HttpException('请先在「设置」中配置个人 Bangumi Token');
+    final token = await _readActiveAuthToken();
+    if (token == null || token.isEmpty) {
+      throw const BangumiAuthRequiredException('登录后即可同步追番状态到 Bangumi');
     }
 
     await _postNoContent(
       '/v0/users/-/collections/$subjectId',
       {'type': collectionType},
       bearerToken: token,
+      forceOfficial: true,
     );
     await _updateCache((root) {
       final col = (root['collections'] as Map<String, dynamic>?) ?? {};
@@ -3106,21 +3845,32 @@ class BangumiDiscoveryService {
     String pathAndQuery,
     Map<String, dynamic> body, {
     required String bearerToken,
+    bool forceOfficial = false,
   }) async {
     final mirror = BangumiMirrorService.instance;
-    final origin = mirror.apiOrigin;
+    final origin = forceOfficial ? _officialApiOrigin : mirror.apiOrigin;
     final uri = Uri.parse('$origin$pathAndQuery');
     final client = HttpClient()..connectionTimeout = _timeout;
     try {
       final payload = utf8.encode(jsonEncode(body));
       final req = await client.postUrl(uri).timeout(_timeout);
-      _applyHeaders(req, uri.toString(), mirror);
+      if (forceOfficial) {
+        req.headers.set(HttpHeaders.userAgentHeader, 'Kurako/1.0');
+        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      } else {
+        _applyHeaders(req, uri.toString(), mirror);
+      }
       req.headers.contentType = ContentType.json;
       req.contentLength = payload.length;
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearerToken');
       req.add(payload);
       final resp = await req.close().timeout(_timeout);
       await resp.drain<void>().timeout(_timeout);
+      if (resp.statusCode == 401 || resp.statusCode == 403) {
+        throw const BangumiAuthRequiredException(
+          'Bangumi 登录状态已失效，请在「设置」中重新登录',
+        );
+      }
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         throw HttpException(
           '更新追番状态失败 (HTTP ${resp.statusCode})',
@@ -3213,35 +3963,43 @@ class BangumiDiscoveryService {
 
   Future<Map<String, dynamic>> _postJson(
     String pathAndQuery,
-    Map<String, dynamic> body,
-  ) async {
+    Map<String, dynamic> body, {
+    Duration? timeout,
+    int maxAttempts = 2,
+    bool forceOfficial = false,
+  }) async {
     final mirror = BangumiMirrorService.instance;
-    final origin = mirror.apiOrigin;
+    final effectiveTimeout = timeout ?? _timeout;
+    final origin = forceOfficial ? _officialApiOrigin : mirror.apiOrigin;
     final uri = Uri.parse('$origin$pathAndQuery');
     final payload = utf8.encode(jsonEncode(body));
     String? token;
-    if (!mirror.enabled) {
-      final raw = (await _creds.readPersonalToken() ?? '').trim();
-      if (raw.isNotEmpty) token = raw;
+    if (forceOfficial || !mirror.enabled) {
+      token = await _readActiveAuthToken();
     }
 
     Object? lastError;
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        final req = await _sharedClient.postUrl(uri).timeout(_timeout);
-        _applyHeaders(req, uri.toString(), mirror);
+        final req = await _sharedClient.postUrl(uri).timeout(effectiveTimeout);
+        if (forceOfficial) {
+          req.headers.set(HttpHeaders.userAgentHeader, 'Kurako/1.0');
+          req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        } else {
+          _applyHeaders(req, uri.toString(), mirror);
+        }
         req.headers.contentType = ContentType.json;
         req.contentLength = payload.length;
         if (token != null) {
           req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
         }
         req.add(payload);
-        final resp = await req.close().timeout(_timeout);
+        final resp = await req.close().timeout(effectiveTimeout);
         final text = await resp
             .transform(utf8.decoder)
             .join()
-            .timeout(_timeout);
-        if (resp.statusCode >= 500 && attempt == 0) {
+            .timeout(effectiveTimeout);
+        if (resp.statusCode >= 500 && attempt + 1 < maxAttempts) {
           lastError = HttpException(
             'Bangumi API 错误 (HTTP ${resp.statusCode})',
             uri: uri,
@@ -3261,88 +4019,123 @@ class BangumiDiscoveryService {
         return decoded;
       } on TimeoutException catch (e) {
         lastError = e;
-        if (attempt == 1) rethrow;
+        if (attempt + 1 >= maxAttempts) rethrow;
       } on SocketException catch (e) {
         lastError = e;
-        if (attempt == 1) rethrow;
+        if (attempt + 1 >= maxAttempts) rethrow;
       }
     }
-    throw lastError ?? TimeoutException('请求超时', _timeout);
+    throw lastError ?? TimeoutException('请求超时', effectiveTimeout);
   }
 
   Future<Map<String, dynamic>> _getJsonMap(
     String pathAndQuery, {
     String? bearerToken,
     BangumiCancelToken? cancelToken,
+    bool forceOfficial = false,
   }) async {
     final mirror = BangumiMirrorService.instance;
-    final origin = mirror.apiOrigin;
-    final uri = Uri.parse('$origin$pathAndQuery');
+    final hasAuth = bearerToken != null && bearerToken.isNotEmpty;
+    final canAutoFallbackToMirror = !forceOfficial && !mirror.enabled && !hasAuth;
+    final origins = forceOfficial
+        ? const [_officialApiOrigin]
+        : mirror.enabled
+        ? [mirror.apiOrigin]
+        : _isOfficialApiDegraded && canAutoFallbackToMirror
+        ? const ['https://$bangumiMirrorApiHost', _officialApiOrigin]
+        : canAutoFallbackToMirror
+        ? const [_officialApiOrigin, 'https://$bangumiMirrorApiHost']
+        : const [_officialApiOrigin];
+
     Object? lastError;
-    for (var attempt = 0; attempt < 2; attempt++) {
-      if (cancelToken?.isCancelled ?? false) {
-        throw const BangumiCancelledException();
-      }
-      final ownsClient = cancelToken != null;
-      final client = ownsClient
-          ? (HttpClient()..connectionTimeout = _timeout)
-          : _sharedClient;
-      if (ownsClient) cancelToken.attach(client);
-      try {
-        final req = await client.getUrl(uri).timeout(_timeout);
-        _applyHeaders(req, uri.toString(), mirror);
-        if (bearerToken != null && bearerToken.isNotEmpty && !mirror.enabled) {
-          req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearerToken');
-        }
-        final resp = await req.close().timeout(_timeout);
-        final text = await resp
-            .transform(utf8.decoder)
-            .join()
-            .timeout(_timeout);
+    for (final origin in origins) {
+      final isOfficial = origin == _officialApiOrigin;
+      final uri = Uri.parse('$origin$pathAndQuery');
+      final maxAttempts = origins.length > 1 ? 1 : 2;
+      for (var attempt = 0; attempt < maxAttempts; attempt++) {
         if (cancelToken?.isCancelled ?? false) {
           throw const BangumiCancelledException();
         }
-        if (resp.statusCode >= 500 && attempt == 0) {
-          lastError = HttpException(
-            'Bangumi API 错误 (HTTP ${resp.statusCode})',
-            uri: uri,
-          );
-          continue;
-        }
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
-          throw HttpException(
-            'Bangumi API 错误 (HTTP ${resp.statusCode})',
-            uri: uri,
-          );
-        }
-        final decoded = jsonDecode(text);
-        if (decoded is! Map<String, dynamic>) {
-          throw const FormatException('Bangumi 返回格式异常');
-        }
-        return decoded;
-      } on BangumiCancelledException {
-        rethrow;
-      } on TimeoutException catch (e) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
-        lastError = e;
-        if (attempt == 1) rethrow;
-      } on SocketException catch (e) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
-        lastError = e;
-        if (attempt == 1) rethrow;
-      } catch (e) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
-        rethrow;
-      } finally {
-        if (ownsClient) {
-          cancelToken.detach(client);
-          client.close(force: true);
+        final ownsClient = cancelToken != null;
+        final client = ownsClient
+            ? (HttpClient()..connectionTimeout = _timeout)
+            : _sharedClient;
+        if (ownsClient) cancelToken.attach(client);
+        try {
+          final req = await client.getUrl(uri).timeout(_timeout);
+          if (isOfficial) {
+            req.headers.set(HttpHeaders.userAgentHeader, 'Kurako/1.0');
+            req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+          } else {
+            _applyHeaders(req, uri.toString(), mirror);
+          }
+          if (hasAuth && isOfficial) {
+            req.headers.set(
+              HttpHeaders.authorizationHeader,
+              'Bearer $bearerToken',
+            );
+          }
+          final resp = await req.close().timeout(_timeout);
+          final text = await resp
+              .transform(utf8.decoder)
+              .join()
+              .timeout(_timeout);
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          if (resp.statusCode >= 500 && attempt + 1 < maxAttempts) {
+            lastError = HttpException(
+              'Bangumi API 错误 (HTTP ${resp.statusCode})',
+              uri: uri,
+            );
+            continue;
+          }
+          if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw HttpException(
+              'Bangumi API 错误 (HTTP ${resp.statusCode})',
+              uri: uri,
+            );
+          }
+          final decoded = jsonDecode(text);
+          if (decoded is! Map<String, dynamic>) {
+            throw const FormatException('Bangumi 返回格式异常');
+          }
+          if (isOfficial) _clearOfficialApiDegraded();
+          return decoded;
+        } on BangumiCancelledException {
+          rethrow;
+        } on TimeoutException catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial) _markOfficialApiDegraded();
+        } on SocketException catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial) _markOfficialApiDegraded();
+        } on HandshakeException catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial) _markOfficialApiDegraded();
+        } catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial && e is HttpException && e.message.contains('404')) {
+            rethrow;
+          }
+          break;
+        } finally {
+          if (ownsClient) {
+            cancelToken.detach(client);
+            client.close(force: true);
+          }
         }
       }
     }
@@ -3354,79 +4147,102 @@ class BangumiDiscoveryService {
     BangumiCancelToken? cancelToken,
   }) async {
     final mirror = BangumiMirrorService.instance;
-    final origin = mirror.apiOrigin;
-    final uri = Uri.parse('$origin$pathAndQuery');
     String? token;
     if (!mirror.enabled) {
-      final raw = (await _creds.readPersonalToken() ?? '').trim();
-      if (raw.isNotEmpty) token = raw;
+      token = await _readActiveAuthToken();
     }
+    final origins = mirror.enabled
+        ? [mirror.apiOrigin]
+        : _isOfficialApiDegraded
+        ? const ['https://$bangumiMirrorApiHost', _officialApiOrigin]
+        : const [_officialApiOrigin, 'https://$bangumiMirrorApiHost'];
 
     Object? lastError;
-    for (var attempt = 0; attempt < 2; attempt++) {
-      if (cancelToken?.isCancelled ?? false) {
-        throw const BangumiCancelledException();
-      }
-      final ownsClient = cancelToken != null;
-      final client = ownsClient
-          ? (HttpClient()..connectionTimeout = _timeout)
-          : _sharedClient;
-      if (ownsClient) cancelToken.attach(client);
-      try {
-        final req = await client.getUrl(uri).timeout(_timeout);
-        _applyHeaders(req, uri.toString(), mirror);
-        if (token != null) {
-          req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-        }
-        final resp = await req.close().timeout(_timeout);
-        final text = await resp
-            .transform(utf8.decoder)
-            .join()
-            .timeout(_timeout);
+    for (final origin in origins) {
+      final isOfficial = origin == _officialApiOrigin;
+      final uri = Uri.parse('$origin$pathAndQuery');
+      final maxAttempts = origins.length > 1 ? 1 : 2;
+      for (var attempt = 0; attempt < maxAttempts; attempt++) {
         if (cancelToken?.isCancelled ?? false) {
           throw const BangumiCancelledException();
         }
-        if (resp.statusCode >= 500 && attempt == 0) {
-          lastError = HttpException(
-            'Bangumi API 错误 (HTTP ${resp.statusCode})',
-            uri: uri,
-          );
-          continue;
-        }
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
-          throw HttpException(
-            'Bangumi API 错误 (HTTP ${resp.statusCode})',
-            uri: uri,
-          );
-        }
-        final decoded = jsonDecode(text);
-        if (decoded is! List) {
-          throw const FormatException('Bangumi 列表返回格式异常');
-        }
-        return decoded;
-      } on BangumiCancelledException {
-        rethrow;
-      } on TimeoutException catch (e) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
-        lastError = e;
-        if (attempt == 1) rethrow;
-      } on SocketException catch (e) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
-        lastError = e;
-        if (attempt == 1) rethrow;
-      } catch (e) {
-        if (cancelToken?.isCancelled ?? false) {
-          throw const BangumiCancelledException();
-        }
-        rethrow;
-      } finally {
-        if (ownsClient) {
-          cancelToken.detach(client);
-          client.close(force: true);
+        final ownsClient = cancelToken != null;
+        final client = ownsClient
+            ? (HttpClient()..connectionTimeout = _timeout)
+            : _sharedClient;
+        if (ownsClient) cancelToken.attach(client);
+        try {
+          final req = await client.getUrl(uri).timeout(_timeout);
+          if (isOfficial) {
+            req.headers.set(HttpHeaders.userAgentHeader, 'Kurako/1.0');
+            req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+          } else {
+            _applyHeaders(req, uri.toString(), mirror);
+          }
+          if (token != null && isOfficial) {
+            req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+          }
+          final resp = await req.close().timeout(_timeout);
+          final text = await resp
+              .transform(utf8.decoder)
+              .join()
+              .timeout(_timeout);
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          if (resp.statusCode >= 500 && attempt + 1 < maxAttempts) {
+            lastError = HttpException(
+              'Bangumi API 错误 (HTTP ${resp.statusCode})',
+              uri: uri,
+            );
+            continue;
+          }
+          if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw HttpException(
+              'Bangumi API 错误 (HTTP ${resp.statusCode})',
+              uri: uri,
+            );
+          }
+          final decoded = jsonDecode(text);
+          if (decoded is! List) {
+            throw const FormatException('Bangumi 列表返回格式异常');
+          }
+          if (isOfficial) _clearOfficialApiDegraded();
+          return decoded;
+        } on BangumiCancelledException {
+          rethrow;
+        } on TimeoutException catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial) _markOfficialApiDegraded();
+        } on SocketException catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial) _markOfficialApiDegraded();
+        } on HandshakeException catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial) _markOfficialApiDegraded();
+        } catch (e) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const BangumiCancelledException();
+          }
+          lastError = e;
+          if (isOfficial && e is HttpException && e.message.contains('404')) {
+            rethrow;
+          }
+          break;
+        } finally {
+          if (ownsClient) {
+            cancelToken.detach(client);
+            client.close(force: true);
+          }
         }
       }
     }

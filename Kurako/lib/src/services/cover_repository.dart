@@ -28,9 +28,15 @@ class CoverLoadException implements Exception {
 class CoverRepository {
   static final instance = CoverRepository(persistAsync: true);
   static final HttpClient _downloadClient = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 15)
+    ..connectionTimeout = const Duration(seconds: 10)
     ..idleTimeout = const Duration(seconds: 30)
     ..maxConnectionsPerHost = 6;
+
+  /// Short-lived circuit breaker: when `lain.bgm.tv` fails repeatedly on a
+  /// restricted/domestic network, anonymous cover requests try the public
+  /// mirror host first for 5 minutes before re-probing official CDN.
+  static int _officialCoverFailures = 0;
+  static DateTime? _officialCoverDegradedUntil;
   final Future<Directory> Function() directory;
   final CoverFetcher fetch;
   final Future<void> Function(Uint8List) validate;
@@ -312,42 +318,115 @@ class CoverRepository {
     Map<String, String> headers,
   ) async {
     final mirrorHost = BangumiMirrorService.instance.imageHost;
-    final hosts = {'lain.bgm.tv', 'bgmimg.anibt.net', mirrorHost};
+    final hosts = {
+      'lain.bgm.tv',
+      'bgmimg.anibt.net',
+      'lain.agm.lat',
+      mirrorHost,
+    };
     if (uri.scheme != 'https' ||
         !hosts.contains(uri.host) ||
         uri.hasPort ||
         uri.userInfo.isNotEmpty) {
       throw const CoverLoadException();
     }
-    final candidates = <Uri>[uri];
-    final fallback = _resizedFallbackUri(uri);
-    if (fallback != null && fallback != uri) {
-      candidates.add(fallback);
+
+    final hasAuthOrCookie = headers.keys.any((k) {
+      final lower = k.toLowerCase();
+      return lower == 'cookie' || lower == 'authorization';
+    });
+    final canAutoFallbackToMirror =
+        uri.host == 'lain.bgm.tv' &&
+        mirrorHost.isNotEmpty &&
+        mirrorHost != 'lain.bgm.tv' &&
+        !hasAuthOrCookie;
+
+    final now = DateTime.now();
+    final officialDegraded =
+        canAutoFallbackToMirror &&
+        _officialCoverDegradedUntil != null &&
+        now.isBefore(_officialCoverDegradedUntil!);
+
+    final mirrorHeaders = BangumiMirrorService.instance.enabled
+        ? BangumiMirrorService.instance.headersForCover(
+            uri.replace(host: mirrorHost).toString(),
+          )
+        : const {'User-Agent': kBangumiMirrorDirectUserAgent};
+
+    final candidates = <({Uri uri, Map<String, String> headers, bool isOfficial})>[];
+    void addWithResized(
+      Uri base,
+      Map<String, String> reqHeaders, {
+      required bool isOfficial,
+    }) {
+      candidates.add((uri: base, headers: reqHeaders, isOfficial: isOfficial));
+      final resized = _resizedFallbackUri(base);
+      if (resized != null && resized != base) {
+        candidates.add((
+          uri: resized,
+          headers: reqHeaders,
+          isOfficial: isOfficial,
+        ));
+      }
+    }
+
+    if (officialDegraded) {
+      addWithResized(
+        uri.replace(host: mirrorHost),
+        mirrorHeaders,
+        isOfficial: false,
+      );
+      addWithResized(uri, headers, isOfficial: true);
+    } else {
+      addWithResized(uri, headers, isOfficial: uri.host == 'lain.bgm.tv');
+      if (canAutoFallbackToMirror) {
+        addWithResized(
+          uri.replace(host: mirrorHost),
+          mirrorHeaders,
+          isOfficial: false,
+        );
+      }
     }
 
     Object? lastError;
     for (final candidate in candidates) {
-      const delays = [
-        Duration.zero,
-        Duration(milliseconds: 300),
-        Duration(milliseconds: 800),
-      ];
+      // Official primary gets a quick single retry before failing over to
+      // mirror so domestic networks don't stall for tens of seconds per card.
+      final delays = (candidate.isOfficial && canAutoFallbackToMirror)
+          ? const [Duration.zero]
+          : const [
+              Duration.zero,
+              Duration(milliseconds: 300),
+              Duration(milliseconds: 800),
+            ];
       for (final delay in delays) {
         if (delay > Duration.zero) {
           await Future<void>.delayed(delay);
         }
         try {
-          return await _downloadOnce(candidate, headers, mirrorHost);
+          final bytes = await _downloadOnce(
+            candidate.uri,
+            candidate.headers,
+            mirrorHost,
+          );
+          if (candidate.isOfficial) {
+            _officialCoverFailures = 0;
+            _officialCoverDegradedUntil = null;
+          }
+          return bytes;
         } on _RetryableCoverException catch (e) {
           lastError = e;
         } on TimeoutException catch (e) {
           lastError = e;
+          if (candidate.isOfficial) _recordOfficialCoverFailure();
         } on SocketException catch (e) {
           lastError = e;
+          if (candidate.isOfficial) _recordOfficialCoverFailure();
         } on HttpException catch (e) {
           lastError = e;
         } on HandshakeException catch (e) {
           lastError = e;
+          if (candidate.isOfficial) _recordOfficialCoverFailure();
         } on CoverLoadException catch (e) {
           lastError = e;
           break; // Non-retryable for this URL; try fallback candidate if any.
@@ -356,6 +435,15 @@ class CoverRepository {
     }
     if (lastError is CoverLoadException) throw lastError;
     throw const CoverLoadException();
+  }
+
+  static void _recordOfficialCoverFailure() {
+    _officialCoverFailures++;
+    if (_officialCoverFailures >= 3) {
+      _officialCoverDegradedUntil = DateTime.now().add(
+        const Duration(minutes: 5),
+      );
+    }
   }
 
   static Future<Uint8List> _downloadOnce(
@@ -409,7 +497,7 @@ class CoverRepository {
         return bytes;
       }
       throw const CoverLoadException();
-    })().timeout(const Duration(seconds: 40));
+    })().timeout(const Duration(seconds: 12));
   }
 }
 

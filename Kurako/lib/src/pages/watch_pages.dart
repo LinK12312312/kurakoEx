@@ -54,63 +54,77 @@ class _WatchSummaryCardState extends ConsumerState<WatchSummaryCard> {
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.secondaryContainer,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(
-                      Icons.bar_chart_rounded,
-                      color: theme.colorScheme.onSecondaryContainer,
+                  Row(
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.secondaryContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(
+                          Icons.bar_chart_rounded,
+                          color: theme.colorScheme.onSecondaryContainer,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text('观看统计', style: theme.textTheme.titleMedium),
+                      ),
+                      const Icon(Icons.arrow_forward_rounded),
+                    ],
+                  ),
+                  const SizedBox(height: 24),
+                  data.when(
+                    loading: () => const LinearProgressIndicator(),
+                    error: (_, _) => const Text('统计暂不可用，点击重试'),
+                    data: (stats) => Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          watchDuration(stats.totalMs),
+                          style: theme.textTheme.headlineSmall,
+                        ),
+                        const SizedBox(height: 20),
+                        Wrap(
+                          spacing: 24,
+                          runSpacing: 12,
+                          children: [
+                            _Metric('${stats.animeCount}', '部番剧'),
+                            _Metric('${stats.episodeCount}', '个单集'),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text('观看统计', style: theme.textTheme.titleMedium),
-                  ),
-                  const Icon(Icons.arrow_forward_rounded),
                 ],
               ),
-              const SizedBox(height: 24),
-              data.when(
-                loading: () => const LinearProgressIndicator(),
-                error: (_, _) => const Text('统计暂不可用，点击重试'),
-                data: (stats) => Column(
+              Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      watchDuration(stats.totalMs),
-                      style: theme.textTheme.headlineSmall,
-                    ),
-                    const SizedBox(height: 20),
-                    Wrap(
-                      spacing: 24,
-                      runSpacing: 12,
-                      children: [
-                        _Metric('${stats.animeCount}', '部番剧'),
-                        _Metric('${stats.episodeCount}', '个单集'),
-                      ],
+                    Text('近 7 天', style: theme.textTheme.labelMedium),
+                    const SizedBox(height: 8),
+                    week.when(
+                      loading: () => const SizedBox(
+                        height: 90,
+                        child: Center(child: CircularProgressIndicator()),
+                      ),
+                      error: (_, _) =>
+                          const SizedBox(height: 90, child: Text('近期统计暂不可用')),
+                      data: (stats) => WatchWeekBars(days: stats.days),
                     ),
                   ],
                 ),
-              ),
-              const SizedBox(height: 16),
-              Text('近 7 天', style: theme.textTheme.labelMedium),
-              const SizedBox(height: 8),
-              week.when(
-                loading: () => const SizedBox(
-                  height: 90,
-                  child: Center(child: CircularProgressIndicator()),
-                ),
-                error: (_, _) =>
-                    const SizedBox(height: 90, child: Text('近期统计暂不可用')),
-                data: (stats) => WatchWeekBars(days: stats.days),
               ),
             ],
           ),

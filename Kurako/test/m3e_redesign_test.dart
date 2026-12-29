@@ -1794,7 +1794,8 @@ void main() {
     );
     final summary = tester.getRect(find.byType(WatchSummaryCard));
     expect(summary.top, closeTo(account.top, 1));
-    await tester.tap(find.text('关于 Kurako'));
+    expect(summary.bottom, closeTo(account.bottom, 1));
+    await tester.tap(find.text('关于 KurakoEx'));
     await tester.pumpAndSettle();
     expect(find.byType(AboutPanel), findsOneWidget);
     await _unmount(tester);
@@ -1934,8 +1935,8 @@ void main() {
     await _capture(tester, boundary, 'settings-proxy-expanded');
     await tester.tap(find.text('连接与反向代理'));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('关于 Kurako'));
-    await tester.tap(find.text('关于 Kurako'));
+    await tester.ensureVisible(find.text('关于 KurakoEx'));
+    await tester.tap(find.text('关于 KurakoEx'));
     await tester.pumpAndSettle();
     expect(find.byType(AboutPanel), findsOneWidget);
     await tester.ensureVisible(find.text('致谢'));

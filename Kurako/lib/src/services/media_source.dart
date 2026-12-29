@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:saf_util/saf_util.dart';
 import 'package:saf_util/saf_util_platform_interface.dart';
 
@@ -12,8 +13,13 @@ import '../rust/api.dart' as rust;
 import '../rust/models.dart';
 import '../services/download_storage.dart';
 import '../services/security_scope.dart';
+import 'cloud_offline_client.dart';
 import 'external_player.dart' show smbUncPath, ensureUncAuth;
 import 'ios_platform.dart';
+import 'magnet_offline_settings.dart';
+import 'native_115_client.dart';
+import 'native_115_stream_proxy.dart';
+import 'webdav_scan_rules.dart';
 
 class _SafScanCancelled implements Exception {
   const _SafScanCancelled();
@@ -57,6 +63,7 @@ abstract class MediaSource {
     'saf' => SafMediaSource(),
     'smb' => SmbMediaSource(),
     'webdav' => WebDavMediaSource(),
+    'cloud115' => Cloud115MediaSource(),
     _ => LocalMediaSource(),
   };
 
@@ -119,6 +126,7 @@ String playbackTransportLabel(Episode episode, PlayableHandle? handle) {
   return switch (episode.sourceType) {
     'smb' => 'SMB',
     'webdav' => 'WebDAV',
+    'cloud115' => '115 网盘直连',
     'saf' => 'Android SAF',
     _ => '本地文件',
   };
@@ -551,6 +559,308 @@ class WebDavMediaSource extends MediaSource {
     }
     try {
       return await rust.webdavListSubtitles(remoteUri: episode.filePath);
+    } catch (_) {
+      return const [];
+    }
+  }
+}
+
+/// Native 115 Cloud media source: scans a user-selected cloud folder via
+/// [Native115Client] with persistent directory-timestamp snapshot caching
+/// (skipping unchanged anime subfolders completely to minimize API calls) and
+/// streams playback through [Native115StreamProxy] with auto-refresh on 403.
+class Cloud115MediaSource extends MediaSource {
+  Cloud115MediaSource({this.incremental = true});
+
+  final bool incremental;
+
+  static const Set<String> _kSystemDirs = {
+    '@eadir',
+    '#recycle',
+    '__macosx',
+    '\$recycle.bin',
+    'system volume information',
+  };
+
+  @override
+  String get sourceType => 'cloud115';
+
+  @override
+  Future<String?> pickFolder() async {
+    throw UnsupportedError('115 云盘目录请通过媒体来源菜单选择');
+  }
+
+  Future<String> _requireCookie() async {
+    final cfg = await MagnetOfflineSettingsService.instance.load();
+    final cookie = normalize115Cookie(cfg.native115Cookie);
+    if (!hasRequired115CookieKeys(cookie)) {
+      throw StateError('尚未登录 115 网盘，请先在「我的 → 磁力与离线入库」或添加媒体来源时扫码登录');
+    }
+    return cookie;
+  }
+
+  Future<File> _scanCacheFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File(p.join(dir.path, 'cloud115_scan_cache_v1.json'));
+  }
+
+  Future<Map<String, ({int modifiedAt, List<ScannedFile> files})>>
+  _loadDirCache(String ownerUid) async {
+    final result = <String, ({int modifiedAt, List<ScannedFile> files})>{};
+    try {
+      final file = await _scanCacheFile();
+      if (!await file.exists()) return result;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map<String, dynamic>) return result;
+      if ((decoded['owner_uid'] ?? '').toString() != ownerUid) return result;
+      final dirs = decoded['dirs'];
+      if (dirs is! Map) return result;
+      for (final entry in dirs.entries) {
+        final raw = entry.value;
+        if (raw is! Map) continue;
+        final modAt = (raw['modified_at'] as num?)?.toInt() ?? 0;
+        final rawFiles = raw['files'] as List? ?? const [];
+        final files = <ScannedFile>[];
+        for (final rf in rawFiles) {
+          if (rf is! Map) continue;
+          files.add(
+            ScannedFile(
+              uri: (rf['uri'] ?? '').toString(),
+              fileName: (rf['file_name'] ?? '').toString(),
+              relativeParent: (rf['relative_parent'] ?? '').toString(),
+              fileSize: (rf['file_size'] as num?)?.toInt() ?? 0,
+            ),
+          );
+        }
+        result[entry.key.toString()] = (modifiedAt: modAt, files: files);
+      }
+    } catch (_) {}
+    return result;
+  }
+
+  Future<void> _saveDirCache(
+    String ownerUid,
+    Map<String, ({int modifiedAt, List<ScannedFile> files})> cache,
+  ) async {
+    try {
+      final file = await _scanCacheFile();
+      await file.parent.create(recursive: true);
+      final encoded = {
+        'owner_uid': ownerUid,
+        'dirs': {
+          for (final entry in cache.entries)
+            entry.key: {
+              'modified_at': entry.value.modifiedAt,
+              'files': [
+                for (final f in entry.value.files)
+                  {
+                    'uri': f.uri,
+                    'file_name': f.fileName,
+                    'relative_parent': f.relativeParent,
+                    'file_size': f.fileSize,
+                  },
+              ],
+            },
+        },
+      };
+      await file.writeAsString(jsonEncode(encoded), flush: false);
+    } catch (_) {}
+  }
+
+  bool _shouldSkipDir(String name, WebDavScanRules rules) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return true;
+    if (rules.skipDotDirs && trimmed.startsWith('.')) return true;
+    if (rules.skipSystemDirs && _kSystemDirs.contains(trimmed.toLowerCase())) {
+      return true;
+    }
+    return false;
+  }
+
+  bool _matchesVideoRules(
+    CloudFileEntry file,
+    WebDavScanRules rules,
+    Set<String> allowedExts,
+  ) {
+    final dot = file.name.lastIndexOf('.');
+    if (dot < 0 || dot + 1 >= file.name.length) return false;
+    final ext = file.name.substring(dot + 1).toLowerCase();
+    if (!allowedExts.contains(ext)) return false;
+    if (rules.minVideoSizeEnabled) {
+      if (file.size <= 0 && rules.skipUnknownSize) return false;
+      final minBytes = rules.minVideoSizeMb * 1024 * 1024;
+      if (file.size > 0 && file.size < minBytes) return false;
+    }
+    if (rules.excludeKeywordsEnabled && rules.excludeKeywords.isNotEmpty) {
+      final lowerName = file.name.toLowerCase();
+      for (final rawKw in rules.excludeKeywords) {
+        final kw = rawKw.trim().toLowerCase();
+        if (kw.isEmpty) continue;
+        final escaped = RegExp.escape(kw);
+        final re = RegExp('(^|[^a-z0-9])$escaped([^a-z0-9]|\$)');
+        if (re.hasMatch(lowerName)) return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  Future<List<ScannedFile>> enumerate(
+    String folderUri, {
+    bool Function()? isCancelled,
+  }) async {
+    final cookie = await _requireCookie();
+    final parsed = parseCloud115Uri(folderUri);
+    final rootPath = parsed.cloudPath;
+    if (rootPath == '/') {
+      throw StateError('为防止触发 115 风控，禁止直接扫描网盘根目录，请选择具体的追番文件夹');
+    }
+
+    final ownerUid = extract115UidFromCookie(cookie);
+    final rules = await WebDavScanRules.load();
+    final allowedExts = (rules.customVideoExtsEnabled
+            ? rules.allowedVideoExts
+            : kDefaultVideoExts)
+        .map((e) => e.trim().toLowerCase().replaceFirst('.', ''))
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    final maxDepth = rules.maxDepthEnabled ? rules.maxDepth : 6;
+
+    final client = Native115Client(cookie: cookie);
+    final cache = await _loadDirCache(ownerUid);
+    final nextCache = <String, ({int modifiedAt, List<ScannedFile> files})>{};
+    final out = <ScannedFile>[];
+
+    Future<List<ScannedFile>> walkDir(
+      String dirPath,
+      String relPrefix,
+      int depth,
+      int knownModifiedAt,
+    ) async {
+      if (isCancelled?.call() == true) {
+        throw const _SafScanCancelled();
+      }
+      final cached = cache[dirPath];
+      if (incremental &&
+          depth > 0 &&
+          knownModifiedAt > 0 &&
+          cached != null &&
+          cached.modifiedAt == knownModifiedAt) {
+        nextCache[dirPath] = cached;
+        return cached.files;
+      }
+
+      final entries = await client.listFiles(
+        dirPath,
+        forceRefresh: depth == 0 && !incremental,
+      );
+      final collected = <ScannedFile>[];
+      for (final entry in entries) {
+        if (isCancelled?.call() == true) {
+          throw const _SafScanCancelled();
+        }
+        if (entry.isDirectory) {
+          if (depth >= maxDepth || _shouldSkipDir(entry.name, rules)) continue;
+          final childRel = relPrefix.isEmpty
+              ? entry.name
+              : '$relPrefix/${entry.name}';
+          final childFiles = await walkDir(
+            entry.fullPath,
+            childRel,
+            depth + 1,
+            entry.modifiedAt,
+          );
+          collected.addAll(childFiles);
+        } else if (_matchesVideoRules(entry, rules, allowedExts)) {
+          if (entry.pickCode.isEmpty) continue;
+          collected.add(
+            ScannedFile(
+              uri: buildCloud115FileUri(
+                entry.fullPath,
+                pickCode: entry.pickCode,
+                fileId: entry.id,
+              ),
+              fileName: entry.name,
+              relativeParent: relPrefix,
+              fileSize: entry.size,
+            ),
+          );
+        }
+      }
+      if (knownModifiedAt > 0) {
+        nextCache[dirPath] = (modifiedAt: knownModifiedAt, files: collected);
+      }
+      return collected;
+    }
+
+    final files = await walkDir(rootPath, '', 0, 0);
+    out.addAll(files);
+    // Keep snapshots for any other folders under the same 115 account.
+    final mergedCache = Map<String, ({int modifiedAt, List<ScannedFile> files})>.of(
+      cache,
+    )..addAll(nextCache);
+    await _saveDirCache(ownerUid, mergedCache);
+    return out;
+  }
+
+  Future<String> _resolvePickCode(Episode episode, String cookie) async {
+    final parsed = parseCloud115Uri(episode.filePath);
+    if (parsed.pickCode.isNotEmpty) return parsed.pickCode;
+    final norm = parsed.cloudPath;
+    final idx = norm.lastIndexOf('/');
+    final parent = idx <= 0 ? '/' : norm.substring(0, idx);
+    final entries = await Native115Client(cookie: cookie).listFiles(parent);
+    for (final e in entries) {
+      if (!e.isDirectory && e.name == episode.fileName && e.pickCode.isNotEmpty) {
+        return e.pickCode;
+      }
+    }
+    throw StateError('无法找到 115 文件「${episode.fileName}」的 pickcode，请重新扫描目录');
+  }
+
+  @override
+  Future<PlayableHandle> resolvePlayable(Episode episode) async {
+    final cookie = await _requireCookie();
+    final pc = await _resolvePickCode(episode, cookie);
+    final proxyUrl = await Native115StreamProxy.instance.registerPlayable(
+      pickCode: pc,
+      fileName: episode.fileName,
+      cookie: cookie,
+      prewarm: true,
+    );
+    return PlayableHandle(
+      proxyUrl,
+      onRelease: () async =>
+          Native115StreamProxy.instance.unregisterPlayable(proxyUrl),
+    );
+  }
+
+  @override
+  Future<List<SubtitleCandidate>> listSubtitles(Episode episode) async {
+    try {
+      final cookie = await _requireCookie();
+      final parsed = parseCloud115Uri(episode.filePath);
+      final idx = parsed.cloudPath.lastIndexOf('/');
+      final parent = idx <= 0 ? '/' : parsed.cloudPath.substring(0, idx);
+      final entries = await Native115Client(cookie: cookie).listFiles(parent);
+      final files = entries.where((e) => !e.isDirectory && e.pickCode.isNotEmpty);
+      final matched = (await rust.matchingSubtitleFileNames(
+        videoName: episode.fileName,
+        subtitleNames: files.map((f) => f.name).toList(),
+      )).toSet();
+      final out = <SubtitleCandidate>[];
+      for (final f in files) {
+        if (!matched.contains(f.name)) continue;
+        final uri = await Native115StreamProxy.instance.registerPlayable(
+          pickCode: f.pickCode,
+          fileName: f.name,
+          cookie: cookie,
+          prewarm: false,
+        );
+        out.add(SubtitleCandidate(fileName: f.name, uri: uri));
+      }
+      out.sort((a, b) => a.fileName.compareTo(b.fileName));
+      return out;
     } catch (_) {
       return const [];
     }

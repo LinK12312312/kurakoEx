@@ -6,6 +6,9 @@ import '../state/providers.dart';
 import '../state/home_preferences.dart';
 import 'ani_rss_page.dart';
 import 'bangumi_discovery_home_page.dart';
+import '../services/auto_chase_service.dart';
+import '../services/magnet_offline_settings.dart';
+import '../services/scan_coordinator.dart';
 import '../ui/navigation.dart';
 import '../ui/page_switch_transition.dart';
 import '../widgets/mikan_icon.dart';
@@ -37,6 +40,20 @@ class _HomePageState extends ConsumerState<HomePage> {
   void initState() {
     super.initState();
     _refreshAllMetadataOnce();
+    AutoChaseService.instance.maybeAutoCheckOnLaunch(
+      onOrganizeCompleted: () async {
+        if (!mounted) return;
+        await ref
+            .read(scanCoordinatorProvider.notifier)
+            .start(
+              incremental: true,
+              preferredCloudPath: MagnetOfflineSettingsService
+                  .instance
+                  .config
+                  .activeTargetRootPath,
+            );
+      },
+    );
   }
 
   /// Silently refresh Bangumi metadata for the WHOLE library once per app
@@ -67,7 +84,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     (Icons.bookmark_outline, Icons.bookmark, '追番', false),
     (Icons.settings_outlined, Icons.settings, '设置', false),
     (Icons.home_outlined, Icons.home_rounded, '首页', false),
-    (null, null, 'Ani-RSS', true),
+    (null, null, '追更', true),
   ];
 
   /// Index into [_destinations] of the page the user chose to start on. With

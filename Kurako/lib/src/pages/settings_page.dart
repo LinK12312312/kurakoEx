@@ -9,6 +9,8 @@ import '../rust/api.dart' as rust;
 import '../services/bangumi_credentials.dart';
 import '../services/bangumi_oauth.dart';
 import '../services/bangumi_mirror.dart';
+import '../services/magnet_offline_settings.dart';
+import '../services/native_115_client.dart';
 import '../state/providers.dart';
 import '../ui/nav_card.dart';
 import '../ui/page_components.dart';
@@ -18,14 +20,14 @@ import 'about_page.dart';
 import 'downloads_page.dart';
 import 'magnet_offline_settings_page.dart';
 import 'media_sources_page.dart';
-import 'maintenance_page.dart';
 import 'preferences_page.dart';
 import 'watch_pages.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
-  const SettingsPage({super.key, this.active = true});
+  const SettingsPage({super.key, this.active = true, this.embedded = true});
 
   final bool active;
+  final bool embedded;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -39,6 +41,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    unawaited(MagnetOfflineSettingsService.instance.load());
     ref.listenManual(bangumiRefreshStateProvider, (previous, next) {
       _renewalNoticeTimer?.cancel();
       final visible =
@@ -90,7 +93,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
     return SettingsScaffold(
       title: '我的',
-      embedded: true,
+      embedded: widget.embedded,
       body: KurakoPageList(
         centerContent: true,
         children: [
@@ -128,23 +131,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ],
                 );
               }
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(flex: 2, child: account),
-                  const SizedBox(width: 12),
-                  const Expanded(
-                    child: Align(
-                      alignment: Alignment.topCenter,
-                      child: WatchSummaryCard(),
-                    ),
-                  ),
-                ],
+              return IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(flex: 2, child: account),
+                    const SizedBox(width: 12),
+                    const Expanded(child: WatchSummaryCard()),
+                  ],
+                ),
               );
             },
           ),
           // Keep the account summary visually connected to the settings
           // cards; the page list already provides its outer breathing room.
+          const SizedBox(height: 10),
+          _buildCloud115QuickCard(context, open),
           const SizedBox(height: 8),
           KurakoCardGrid(
             children: [
@@ -166,7 +168,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               SettingsNavCard(
                 icon: Icons.bolt_rounded,
                 title: '磁力与离线入库',
-                subtitle: '离线通道、整理与命名规则',
+                subtitle: '115 目录、整理与命名',
                 tone: NavCardTone.primary,
                 onTap: () => open(
                   MediaQuery.sizeOf(context).width >= 840
@@ -179,13 +181,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               SettingsNavCard(
                 icon: Icons.tune_rounded,
                 title: '偏好设置',
-                subtitle: '播放、字幕与界面外观',
+                subtitle: '播放、字幕、外观与维护',
                 onTap: () => open(const PreferencesPage()),
               ),
               SettingsNavCard(
                 icon: Icons.folder_outlined,
                 title: '媒体来源',
-                subtitle: '本地、SMB 与 WebDAV 目录',
+                subtitle: '115 网盘、本地、SMB 与 WebDAV',
                 tone: NavCardTone.tertiary,
                 onTap: () => open(
                   MediaQuery.sizeOf(context).width >= 840
@@ -196,22 +198,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
               ),
               SettingsNavCard(
-                icon: Icons.build_outlined,
-                title: '维护',
-                subtitle: '清理缓存、备份与屏蔽',
-                tone: NavCardTone.neutral,
-                onTap: () => open(
-                  MediaQuery.sizeOf(context).width >= 840
-                      ? const PreferencesPage(
-                          initialIndex: PreferencesPage.kTabMaintenance,
-                        )
-                      : const MaintenancePage(),
-                ),
-              ),
-              SettingsNavCard(
                 icon: Icons.info_outline_rounded,
-                title: '关于 Kurako',
-                subtitle: '版本信息与开源许可',
+                title: '关于 KurakoEx',
+                subtitle: '版本、开源仓库与致谢',
                 tone: NavCardTone.neutral,
                 onTap: () => open(const AboutPage()),
               ),
@@ -219,6 +208,109 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildCloud115QuickCard(
+    BuildContext context,
+    void Function(Widget page) open,
+  ) {
+    final offlineSettings = MagnetOfflineSettingsService.instance;
+    final limiter = Native115RateLimiter.instance;
+    return ListenableBuilder(
+      listenable: Listenable.merge([offlineSettings, limiter]),
+      builder: (context, _) {
+        final cfg = offlineSettings.config;
+        final loggedIn = hasRequired115CookieKeys(cfg.native115Cookie);
+        final cooling = limiter.isCoolingDown;
+        final remMins = (limiter.remainingCooldown.inSeconds / 60)
+            .ceil()
+            .clamp(1, 60);
+        final cs = Theme.of(context).colorScheme;
+        final displayName = cfg.native115UserName.trim().isNotEmpty
+            ? cfg.native115UserName.trim()
+            : extract115UidFromCookie(cfg.native115Cookie);
+        return Card(
+          margin: EdgeInsets.zero,
+          shape: KurakoShapes.card,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 20,
+              vertical: 6,
+            ),
+            leading: Icon(
+              loggedIn
+                  ? (cooling
+                        ? Icons.shield_outlined
+                        : Icons.cloud_done_rounded)
+                  : Icons.cloud_off_outlined,
+              color: loggedIn
+                  ? (cooling ? cs.error : cs.primary)
+                  : cs.onSurfaceVariant,
+            ),
+            title: Text(
+              loggedIn
+                  ? (displayName.isNotEmpty
+                        ? '115 网盘直连（$displayName）'
+                        : '已登录 115 网盘直连')
+                  : '未登录 115 网盘',
+            ),
+            subtitle: Text(
+              loggedIn
+                  ? (cooling
+                        ? '风控保护冷却中（剩余约 $remMins 分钟）'
+                        : '入库与追番目录：${cfg.native115TargetRootPath}')
+                  : '扫码登录即可直连播放、磁力离线与自动追更',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: loggedIn
+                ? OutlinedButton(
+                    onPressed: () => open(
+                      MediaQuery.sizeOf(context).width >= 840
+                          ? const PreferencesPage(
+                              initialIndex:
+                                  PreferencesPage.kTabMagnetConnection,
+                            )
+                          : const MagnetOfflineSettingsPage(),
+                    ),
+                    child: const Text('目录与设置'),
+                  )
+                : FilledButton.tonalIcon(
+                    onPressed: () async {
+                      final login = await showDialog<Native115LoginResult>(
+                        context: context,
+                        barrierDismissible: false,
+                        builder: (_) => Native115QrLoginDialog(
+                          initialAppType: Native115AppType.fromId(
+                            cfg.native115AppType,
+                          ),
+                        ),
+                      );
+                      if (login == null || !mounted) return;
+                      Native115Client.clearAllCaches();
+                      await offlineSettings.save(
+                        cfg.copyWith(
+                          native115Cookie: login.cookie,
+                          native115AppType: login.appType.id,
+                          native115UserName: login.userName.isNotEmpty
+                              ? login.userName
+                              : login.userId,
+                        ),
+                      );
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('115 登录成功，请在「目录与设置」确认追番库路径'),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                    label: const Text('扫码登录'),
+                  ),
+          ),
+        );
+      },
     );
   }
 
@@ -260,32 +352,27 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         switch (settings.bangumiAuthKind) {
                           BangumiAuthKind.personalAccessToken =>
                             settings.bangumiUsername.isEmpty
-                                ? '登录方式：个人访问令牌'
-                                : '登录方式：个人访问令牌（${settings.bangumiUsername}）',
+                                ? '个人访问令牌'
+                                : '个人访问令牌 · ${settings.bangumiUsername}',
                           BangumiAuthKind.oauth =>
                             settings.bangumiUsername.isEmpty
-                                ? '登录方式：浏览器授权'
-                                : '登录方式：浏览器授权（${settings.bangumiUsername}）',
+                                ? '浏览器授权'
+                                : '浏览器授权 · ${settings.bangumiUsername}',
                         },
-                        _expiryLabel(settings),
-                        // Renewal is an OAuth concept: a personal token has
-                        // neither a refresh flow nor a queryable expiry, so
-                        // renewal status lines stay hidden there.
                         if (settings.bangumiAuthKind !=
                             BangumiAuthKind.personalAccessToken) ...[
+                          _expiryLabel(settings),
                           if (renewal.status != BangumiRefreshStatus.success ||
                               _showRenewalSuccess)
                             switch (renewal.status) {
                               BangumiRefreshStatus.refreshing => '正在续期…',
                               BangumiRefreshStatus.success => '续期成功',
                               BangumiRefreshStatus.networkFailure =>
-                                '续期未完成，已保留现有登录信息。请检查网络后重试。',
+                                '续期失败，请检查网络后重试',
                               BangumiRefreshStatus.reloginRequired =>
-                                '授权已失效或缺少续期凭据，请重新登录。',
-                              BangumiRefreshStatus.ready => '到期前自动检查续期',
+                                '授权已失效，请重新登录',
+                              BangumiRefreshStatus.ready => '到期前自动续期',
                             },
-                          if (renewal.lastSuccess != null)
-                            '上次续期成功：${_accountTime(renewal.lastSuccess!)}',
                         ],
                       ].join('\n'),
                     ),

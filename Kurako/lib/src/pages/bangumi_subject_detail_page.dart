@@ -5,19 +5,23 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../rust/models.dart';
-import '../services/ani_rss_service.dart';
+import '../services/auto_chase_service.dart';
 import '../services/bangumi_discovery_service.dart';
 import '../services/bangumi_mirror.dart';
+import '../services/magnet_offline_settings.dart';
 import '../services/scan_coordinator.dart';
 import '../state/providers.dart';
 import '../ui/cover_hero.dart';
 import '../ui/menu_item.dart';
 import '../widgets/cover_header.dart';
+import '../widgets/mikan_icon.dart';
 import '../widgets/subject_detail_tabs.dart';
 import '../widgets/subject_resource_workbench.dart';
 import '../widgets/window_caption.dart';
 import 'bangumi_search_page.dart';
+import 'detail_page.dart';
 import 'online_subtitle_page.dart';
+import 'settings_page.dart';
 
 /// Detail page opened when tapping a poster on Home or Search.
 /// Reuses [CoverHeaderHero] / [CoverRatingSection] / [CoverHeaderBody] from
@@ -48,7 +52,7 @@ class _BangumiSubjectDetailPageState
     extends ConsumerState<BangumiSubjectDetailPage>
     with SingleTickerProviderStateMixin {
   final _service = BangumiDiscoveryService.instance;
-  final _aniRss = AniRssService.instance;
+  final _autoChase = AutoChaseService.instance;
   final _scrollController = ScrollController();
   final _collapsed = ValueNotifier<bool>(false);
   final _prefetchCancel = BangumiCancelToken();
@@ -73,7 +77,11 @@ class _BangumiSubjectDetailPageState
         if (!mounted) return;
         await ref
             .read(scanCoordinatorProvider.notifier)
-            .start(incremental: true);
+            .start(
+              incremental: true,
+              preferredCloudPath:
+                  MagnetOfflineSettingsService.instance.config.activeTargetRootPath,
+            );
       },
     );
   }
@@ -86,6 +94,21 @@ class _BangumiSubjectDetailPageState
       animeTitle: _displayTitle,
       originalTitle: _anime.name ?? _displayTitle,
       libraryEpisodeCount: libraryMatch?.episodeCount,
+      airDate: _anime.airDate,
+      airWeekday: _anime.airWeekday,
+      totalEps: _anime.totalEps?.toInt(),
+      coverUrl: _anime.coverUrl ?? widget.item.coverUrl,
+      nsfwMode: widget.nsfwMode,
+      onOrganizeCompleted: () async {
+        if (!mounted) return;
+        await ref
+            .read(scanCoordinatorProvider.notifier)
+            .start(
+              incremental: true,
+              preferredCloudPath:
+                  MagnetOfflineSettingsService.instance.config.activeTargetRootPath,
+            );
+      },
     );
   }
 
@@ -111,6 +134,15 @@ class _BangumiSubjectDetailPageState
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    _service.airingStatusRevision.addListener(_onAiringVerified);
+    unawaited(_autoChase.load());
+    unawaited(_service.loadVerifiedAiringCache());
+    unawaited(
+      _service.verifySubjectAiringStatus(
+        widget.item.id,
+        expectedEps: _anime.totalEps?.toInt() ?? widget.item.eps,
+      ),
+    );
     if (_service.peekSubjectDetail(widget.item.id) == null) {
       unawaited(_loadDetail(forceRefresh: false));
     }
@@ -122,8 +154,14 @@ class _BangumiSubjectDetailPageState
     );
   }
 
+  void _onAiringVerified() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   @override
   void dispose() {
+    _service.airingStatusRevision.removeListener(_onAiringVerified);
     _prefetchCancel.cancel();
     _tabController.dispose();
     _scrollController
@@ -156,6 +194,13 @@ class _BangumiSubjectDetailPageState
         _anime = fetched;
         if (forceRefresh) _tabRefreshGen++;
       });
+      unawaited(
+        _service.verifySubjectAiringStatus(
+          widget.item.id,
+          expectedEps: fetched.totalEps?.toInt() ?? widget.item.eps,
+          force: forceRefresh,
+        ),
+      );
       if (showToast) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('元数据已刷新')));
@@ -171,7 +216,44 @@ class _BangumiSubjectDetailPageState
     }
   }
 
+  Future<void> _promptLoginForCollection(int pendingType) async {
+    final goLogin = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('登录 Bangumi 账号'),
+        content: const Text(
+          '登录后即可同步「想看 / 在看 / 看过」等追番状态，不登录也可以正常浏览海报和搜索磁力。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('暂不登录'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('去登录'),
+          ),
+        ],
+      ),
+    );
+    if (goLogin != true || !mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SettingsPage(active: true, embedded: false),
+      ),
+    );
+    if (!mounted) return;
+    if (await _service.hasAuthToken()) {
+      await _setCollection(pendingType);
+    }
+  }
+
   Future<void> _setCollection(int type) async {
+    if (!(await _service.hasAuthToken())) {
+      if (!mounted) return;
+      await _promptLoginForCollection(type);
+      return;
+    }
     try {
       await _service.updateUserCollection(widget.item.id, type);
       if (!mounted) return;
@@ -181,10 +263,14 @@ class _BangumiSubjectDetailPageState
         _anime = _copyAnimeWithCollection(_anime, type);
       });
       widget.onCollectionChanged?.call(widget.item.id, type);
+    } on BangumiAuthRequiredException {
+      if (!mounted) return;
+      await _promptLoginForCollection(type);
     } catch (e) {
       if (!mounted) return;
+      final clean = '$e'.replaceFirst(RegExp(r'^HttpException:\s*'), '');
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('更新收藏状态失败: $e')));
+          .showSnackBar(SnackBar(content: Text('更新收藏状态失败：$clean')));
     }
   }
 
@@ -286,15 +372,16 @@ class _BangumiSubjectDetailPageState
   @override
   Widget build(BuildContext context) {
     final libraryList = ref.watch(animeListProvider).asData?.value;
-    int? libraryEpisodeCount;
+    Anime? libraryMatch;
     if (libraryList != null) {
       for (final a in libraryList) {
         if (a.bangumiId?.toInt() == widget.item.id) {
-          libraryEpisodeCount = a.episodeCount;
+          libraryMatch = a;
           break;
         }
       }
     }
+    final int? libraryEpisodeCount = libraryMatch?.episodeCount;
 
     final expandedHeight = coverHeaderExpandedHeight(
       context,
@@ -336,11 +423,25 @@ class _BangumiSubjectDetailPageState
     title = SizedBox(width: double.infinity, height: kToolbarHeight, child: title);
     if (useCustomCaption) title = WindowDragArea(child: title);
 
+    final isAiring = isAnimeAiringOrUpcoming(
+      airDate: _anime.airDate ?? widget.item.airDate,
+      eps: _anime.totalEps?.toInt() ?? widget.item.eps,
+      endDate: widget.item.endDate,
+      subjectId: widget.item.id,
+    );
+    final isSubscribedAny =
+        _autoChase.findBySubject(
+          subjectId: widget.item.id,
+          title: _displayTitle,
+        ) !=
+        null;
+    final showChaseInHero = isAiring || isSubscribedAny;
+
     final heroControl = ListenableBuilder(
-      listenable: _aniRss,
+      listenable: _autoChase,
       builder: (context, _) {
         final isSubscribedInAniRss =
-            _aniRss.findSubscribedBySubject(
+            _autoChase.findBySubject(
               subjectId: widget.item.id,
               title: _displayTitle,
             ) !=
@@ -354,7 +455,18 @@ class _BangumiSubjectDetailPageState
           onOpenMagnetSearch: _openMagnetSearch,
           onOpenAniRss: _openAniRssSubscribe,
           libraryEpisodeCount: libraryEpisodeCount,
+          onOpenLibraryDetail: libraryMatch == null
+              ? null
+              : () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => DetailPage(
+                      animeId: libraryMatch!.id,
+                      initialAnime: libraryMatch,
+                    ),
+                  ),
+                ),
           isSubscribedInAniRss: isSubscribedInAniRss,
+          showAniRssButton: isAiring || isSubscribedInAniRss,
         );
       },
     );
@@ -406,6 +518,32 @@ class _BangumiSubjectDetailPageState
                     icon: const Icon(Icons.cloud_sync_outlined),
                     onPressed: () =>
                         _loadDetail(showToast: true, forceRefresh: true),
+                  ),
+                if (!showChaseInHero)
+                  PopupMenuButton<String>(
+                    tooltip: '更多操作',
+                    icon: const Icon(Icons.more_vert),
+                    onSelected: (value) {
+                      if (value == 'force_chase') {
+                        _openAniRssSubscribe();
+                      }
+                    },
+                    itemBuilder: (ctx) => [
+                      PopupMenuItem<String>(
+                        value: 'force_chase',
+                        child: Row(
+                          children: [
+                            MikanIcon(
+                              size: 18,
+                              color: Theme.of(ctx).colorScheme.primary,
+                              filled: true,
+                            ),
+                            const SizedBox(width: 10),
+                            const Text('强制开启自动追番（已完结）'),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 if (useCustomCaption) ...[
                   const SizedBox(width: 4),

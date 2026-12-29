@@ -4,33 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-enum OfflineChannel {
-  cd2('cd2', 'CloudDrive2（优先）'),
-  openList('openlist', 'OpenList（备选）');
-
-  const OfflineChannel(this.id, this.label);
-  final String id;
-  final String label;
-
-  static OfflineChannel fromId(String? id) => switch (id) {
-    'openlist' => OfflineChannel.openList,
-    _ => OfflineChannel.cd2,
-  };
-}
-
-enum Cd2AuthMode {
-  password('password', '账号密码'),
-  token('token', 'API Token');
-
-  const Cd2AuthMode(this.id, this.label);
-  final String id;
-  final String label;
-
-  static Cd2AuthMode fromId(String? id) => switch (id) {
-    'token' => Cd2AuthMode.token,
-    _ => Cd2AuthMode.password,
-  };
-}
+import 'native_115_client.dart' show hasRequired115CookieKeys, normalize115Cookie;
 
 enum OfflineConflictPolicy {
   overwrite('overwrite', '覆盖同名文件'),
@@ -104,19 +78,11 @@ const List<({String label, String template})> kMovieRenameTemplatePresets = [
 
 class MagnetOfflineConfig {
   const MagnetOfflineConfig({
-    this.channel = OfflineChannel.cd2,
-    this.cd2BaseUrl = '',
-    this.cd2AuthMode = Cd2AuthMode.password,
-    this.cd2Username = '',
-    this.cd2Password = '',
-    this.cd2Token = '',
-    this.cd2TargetRootPath = '/115open/动画区/追番库',
-    this.cd2StagingPath = '/115open/动画区/暂存区',
-    this.openListBaseUrl = '',
-    this.openListToken = '',
-    this.openListTool = '115 Cloud',
-    this.openListTargetRootPath = '/115/动画区/追番库',
-    this.openListStagingPath = '/115/动画区/暂存区',
+    this.native115Cookie = '',
+    this.native115AppType = 'tv',
+    this.native115UserName = '',
+    this.native115TargetRootPath = '/动画区/追番库',
+    this.native115StagingPath = '/动画区/暂存区',
     this.useStagingFolder = true,
     this.seasonSubfolder = false,
     this.folderNameTemplate = r'${title}',
@@ -141,25 +107,17 @@ class MagnetOfflineConfig {
     this.maxFileNameLength = 120,
     this.conflictPolicy = OfflineConflictPolicy.overwrite,
     this.enabledSources = kDefaultEnabledMagnetSources,
+    this.mikanMirrorHost = '',
     this.pollIntervalSeconds = 4,
     this.autoScanLibraryAfterOrganize = true,
   });
 
-  // Connection
-  final OfflineChannel channel;
-  final String cd2BaseUrl;
-  final Cd2AuthMode cd2AuthMode;
-  final String cd2Username;
-  final String cd2Password;
-  final String cd2Token;
-  final String cd2TargetRootPath;
-  final String cd2StagingPath;
-
-  final String openListBaseUrl;
-  final String openListToken;
-  final String openListTool;
-  final String openListTargetRootPath;
-  final String openListStagingPath;
+  // 115 Direct Connection
+  final String native115Cookie;
+  final String native115AppType;
+  final String native115UserName;
+  final String native115TargetRootPath;
+  final String native115StagingPath;
 
   // Directory & staging
   final bool useStagingFolder;
@@ -192,42 +150,30 @@ class MagnetOfflineConfig {
 
   // Sources & polling
   final Map<String, bool> enabledSources;
+  final String mikanMirrorHost;
   final int pollIntervalSeconds;
   final bool autoScanLibraryAfterOrganize;
 
-  String get activeBaseUrl =>
-      normalizeCloudBaseUrl(channel == OfflineChannel.cd2 ? cd2BaseUrl : openListBaseUrl);
+  String get channelLabel => '115 网盘直连';
+  String get activeBaseUrl => 'https://115.com';
 
-  String get activeTargetRootPath => normalizeCloudPath(
-    channel == OfflineChannel.cd2 ? cd2TargetRootPath : openListTargetRootPath,
-  );
+  String get activeTargetRootPath => normalizeCloudPath(native115TargetRootPath);
 
-  String get activeStagingPath => normalizeCloudPath(
-    channel == OfflineChannel.cd2 ? cd2StagingPath : openListStagingPath,
-  );
+  String get activeStagingPath => normalizeCloudPath(native115StagingPath);
 
-  bool get isActiveChannelConfigured {
-    if (channel == OfflineChannel.cd2) {
-      if (cd2BaseUrl.trim().isEmpty) return false;
-      if (cd2AuthMode == Cd2AuthMode.token) {
-        return cd2Token.trim().isNotEmpty;
-      }
-      return cd2Username.trim().isNotEmpty && cd2Password.isNotEmpty;
-    }
-    return openListBaseUrl.trim().isNotEmpty && openListToken.trim().isNotEmpty;
-  }
+  bool get isActiveChannelConfigured =>
+      hasRequired115CookieKeys(native115Cookie);
 
   bool isSourceEnabled(String id) => enabledSources[id] ?? true;
 
-  static String normalizeCloudBaseUrl(String raw) {
+  static String normalizeMikanHost(String raw) {
     var u = raw.trim();
+    if (u.isEmpty) return '';
     while (u.endsWith('/')) {
       u = u.substring(0, u.length - 1);
     }
-    if (u.isNotEmpty &&
-        !u.startsWith('http://') &&
-        !u.startsWith('https://')) {
-      u = 'http://$u';
+    if (!u.startsWith('http://') && !u.startsWith('https://')) {
+      u = 'https://$u';
     }
     return u;
   }
@@ -244,19 +190,11 @@ class MagnetOfflineConfig {
   }
 
   MagnetOfflineConfig copyWith({
-    OfflineChannel? channel,
-    String? cd2BaseUrl,
-    Cd2AuthMode? cd2AuthMode,
-    String? cd2Username,
-    String? cd2Password,
-    String? cd2Token,
-    String? cd2TargetRootPath,
-    String? cd2StagingPath,
-    String? openListBaseUrl,
-    String? openListToken,
-    String? openListTool,
-    String? openListTargetRootPath,
-    String? openListStagingPath,
+    String? native115Cookie,
+    String? native115AppType,
+    String? native115UserName,
+    String? native115TargetRootPath,
+    String? native115StagingPath,
     bool? useStagingFolder,
     bool? seasonSubfolder,
     String? folderNameTemplate,
@@ -281,24 +219,17 @@ class MagnetOfflineConfig {
     int? maxFileNameLength,
     OfflineConflictPolicy? conflictPolicy,
     Map<String, bool>? enabledSources,
+    String? mikanMirrorHost,
     int? pollIntervalSeconds,
     bool? autoScanLibraryAfterOrganize,
   }) {
     return MagnetOfflineConfig(
-      channel: channel ?? this.channel,
-      cd2BaseUrl: cd2BaseUrl ?? this.cd2BaseUrl,
-      cd2AuthMode: cd2AuthMode ?? this.cd2AuthMode,
-      cd2Username: cd2Username ?? this.cd2Username,
-      cd2Password: cd2Password ?? this.cd2Password,
-      cd2Token: cd2Token ?? this.cd2Token,
-      cd2TargetRootPath: cd2TargetRootPath ?? this.cd2TargetRootPath,
-      cd2StagingPath: cd2StagingPath ?? this.cd2StagingPath,
-      openListBaseUrl: openListBaseUrl ?? this.openListBaseUrl,
-      openListToken: openListToken ?? this.openListToken,
-      openListTool: openListTool ?? this.openListTool,
-      openListTargetRootPath:
-          openListTargetRootPath ?? this.openListTargetRootPath,
-      openListStagingPath: openListStagingPath ?? this.openListStagingPath,
+      native115Cookie: native115Cookie ?? this.native115Cookie,
+      native115AppType: native115AppType ?? this.native115AppType,
+      native115UserName: native115UserName ?? this.native115UserName,
+      native115TargetRootPath:
+          native115TargetRootPath ?? this.native115TargetRootPath,
+      native115StagingPath: native115StagingPath ?? this.native115StagingPath,
       useStagingFolder: useStagingFolder ?? this.useStagingFolder,
       seasonSubfolder: seasonSubfolder ?? this.seasonSubfolder,
       folderNameTemplate: folderNameTemplate ?? this.folderNameTemplate,
@@ -329,6 +260,7 @@ class MagnetOfflineConfig {
       maxFileNameLength: maxFileNameLength ?? this.maxFileNameLength,
       conflictPolicy: conflictPolicy ?? this.conflictPolicy,
       enabledSources: enabledSources ?? this.enabledSources,
+      mikanMirrorHost: mikanMirrorHost ?? this.mikanMirrorHost,
       pollIntervalSeconds: pollIntervalSeconds ?? this.pollIntervalSeconds,
       autoScanLibraryAfterOrganize:
           autoScanLibraryAfterOrganize ?? this.autoScanLibraryAfterOrganize,
@@ -336,16 +268,10 @@ class MagnetOfflineConfig {
   }
 
   Map<String, dynamic> toPrefsJson() => {
-    'channel': channel.id,
-    'cd2BaseUrl': cd2BaseUrl,
-    'cd2AuthMode': cd2AuthMode.id,
-    'cd2Username': cd2Username,
-    'cd2TargetRootPath': cd2TargetRootPath,
-    'cd2StagingPath': cd2StagingPath,
-    'openListBaseUrl': openListBaseUrl,
-    'openListTool': openListTool,
-    'openListTargetRootPath': openListTargetRootPath,
-    'openListStagingPath': openListStagingPath,
+    'native115AppType': native115AppType,
+    'native115UserName': native115UserName,
+    'native115TargetRootPath': native115TargetRootPath,
+    'native115StagingPath': native115StagingPath,
     'useStagingFolder': useStagingFolder,
     'seasonSubfolder': false,
     'folderNameTemplate': folderNameTemplate,
@@ -370,15 +296,14 @@ class MagnetOfflineConfig {
     'maxFileNameLength': maxFileNameLength,
     'conflictPolicy': conflictPolicy.id,
     'enabledSources': enabledSources,
+    'mikanMirrorHost': mikanMirrorHost,
     'pollIntervalSeconds': pollIntervalSeconds,
     'autoScanLibraryAfterOrganize': autoScanLibraryAfterOrganize,
   };
 
   factory MagnetOfflineConfig.fromPrefsJson(
     Map<String, dynamic> json, {
-    String cd2Password = '',
-    String cd2Token = '',
-    String openListToken = '',
+    String native115Cookie = '',
   }) {
     final rawKeywords = json['excludeKeywords'];
     final keywords = rawKeywords is List
@@ -408,22 +333,13 @@ class MagnetOfflineConfig {
               : r'${title}');
 
     return MagnetOfflineConfig(
-      channel: OfflineChannel.fromId(json['channel']?.toString()),
-      cd2BaseUrl: json['cd2BaseUrl']?.toString() ?? '',
-      cd2AuthMode: Cd2AuthMode.fromId(json['cd2AuthMode']?.toString()),
-      cd2Username: json['cd2Username']?.toString() ?? '',
-      cd2Password: cd2Password,
-      cd2Token: cd2Token,
-      cd2TargetRootPath:
-          json['cd2TargetRootPath']?.toString() ?? '/115open/动画区/追番库',
-      cd2StagingPath: json['cd2StagingPath']?.toString() ?? '/115open/动画区/暂存区',
-      openListBaseUrl: json['openListBaseUrl']?.toString() ?? '',
-      openListToken: openListToken,
-      openListTool: json['openListTool']?.toString() ?? '115 Cloud',
-      openListTargetRootPath:
-          json['openListTargetRootPath']?.toString() ?? '/115/动画区/追番库',
-      openListStagingPath:
-          json['openListStagingPath']?.toString() ?? '/115/动画区/暂存区',
+      native115Cookie: native115Cookie,
+      native115AppType: json['native115AppType']?.toString() ?? 'tv',
+      native115UserName: json['native115UserName']?.toString() ?? '',
+      native115TargetRootPath:
+          json['native115TargetRootPath']?.toString() ?? '/动画区/追番库',
+      native115StagingPath:
+          json['native115StagingPath']?.toString() ?? '/动画区/暂存区',
       useStagingFolder: json['useStagingFolder'] as bool? ?? true,
       seasonSubfolder: false,
       folderNameTemplate: migratedFolderTemplate,
@@ -465,6 +381,7 @@ class MagnetOfflineConfig {
         json['conflictPolicy']?.toString(),
       ),
       enabledSources: sources,
+      mikanMirrorHost: json['mikanMirrorHost']?.toString().trim() ?? '',
       pollIntervalSeconds:
           ((json['pollIntervalSeconds'] as num?)?.toInt() ?? 4).clamp(3, 30),
       autoScanLibraryAfterOrganize:
@@ -480,9 +397,7 @@ class MagnetOfflineSettingsService extends ChangeNotifier {
       MagnetOfflineSettingsService._();
 
   static const _prefsKey = 'kurako_magnet_offline_config_v1';
-  static const _secCd2Password = 'kurako_cd2_password_v1';
-  static const _secCd2Token = 'kurako_cd2_token_v1';
-  static const _secOpenListToken = 'kurako_openlist_token_v1';
+  static const _secNative115Cookie = 'kurako_native_115_cookie_v1';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
   MagnetOfflineConfig _config = const MagnetOfflineConfig();
@@ -496,30 +411,20 @@ class MagnetOfflineSettingsService extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_prefsKey);
-      String cd2Password = '';
-      String cd2Token = '';
-      String openListToken = '';
+      String native115Cookie = '';
       try {
-        cd2Password = await _secure.read(key: _secCd2Password) ?? '';
-        cd2Token = await _secure.read(key: _secCd2Token) ?? '';
-        openListToken = await _secure.read(key: _secOpenListToken) ?? '';
+        native115Cookie = await _secure.read(key: _secNative115Cookie) ?? '';
       } catch (_) {}
       if (raw != null && raw.isNotEmpty) {
         final decoded = jsonDecode(raw);
         if (decoded is Map) {
           _config = MagnetOfflineConfig.fromPrefsJson(
             Map<String, dynamic>.from(decoded),
-            cd2Password: cd2Password,
-            cd2Token: cd2Token,
-            openListToken: openListToken,
+            native115Cookie: native115Cookie,
           );
         }
       } else {
-        _config = _config.copyWith(
-          cd2Password: cd2Password,
-          cd2Token: cd2Token,
-          openListToken: openListToken,
-        );
+        _config = _config.copyWith(native115Cookie: native115Cookie);
       }
     } catch (_) {}
     _loaded = true;
@@ -534,20 +439,11 @@ class MagnetOfflineSettingsService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefsKey, jsonEncode(next.toPrefsJson()));
     try {
-      if (next.cd2Password.isEmpty) {
-        await _secure.delete(key: _secCd2Password);
+      final norm115Cookie = normalize115Cookie(next.native115Cookie);
+      if (norm115Cookie.isEmpty) {
+        await _secure.delete(key: _secNative115Cookie);
       } else {
-        await _secure.write(key: _secCd2Password, value: next.cd2Password);
-      }
-      if (next.cd2Token.isEmpty) {
-        await _secure.delete(key: _secCd2Token);
-      } else {
-        await _secure.write(key: _secCd2Token, value: next.cd2Token);
-      }
-      if (next.openListToken.isEmpty) {
-        await _secure.delete(key: _secOpenListToken);
-      } else {
-        await _secure.write(key: _secOpenListToken, value: next.openListToken);
+        await _secure.write(key: _secNative115Cookie, value: norm115Cookie);
       }
     } catch (_) {}
   }

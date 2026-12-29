@@ -11,10 +11,13 @@ import '../widgets/discovery_poster_card.dart';
 import '../widgets/nsfw_mode_icon.dart';
 import 'bangumi_search_page.dart';
 import 'bangumi_subject_detail_page.dart';
+import 'settings_page.dart';
 
 enum _HomeMode { recentHot, seasonal }
 
 enum _AiringFilter { all, ongoing, finished }
+
+enum _HotErrorKind { generic, nsfwNeedsLogin, nsfwMirrorActive }
 
 class BangumiDiscoveryHomePage extends StatefulWidget {
   const BangumiDiscoveryHomePage({super.key, this.onBackStateChanged});
@@ -61,6 +64,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
   bool _hotLoading = true;
   bool _hotLoadingMore = false;
   String? _hotError;
+  _HotErrorKind _hotErrorKind = _HotErrorKind.generic;
   Timer? _slowLoadTimer;
   bool _showSlowNetworkHint = false;
   bool _enablingMirror = false;
@@ -115,12 +119,19 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
   @override
   void initState() {
     super.initState();
+    _service.airingStatusRevision.addListener(_onAiringStatusChanged);
     _scrollController.addListener(_onScrollChanged);
     unawaited(_bootstrap());
   }
 
+  void _onAiringStatusChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   @override
   void dispose() {
+    _service.airingStatusRevision.removeListener(_onAiringStatusChanged);
     _slowLoadTimer?.cancel();
     _scrollController
       ..removeListener(_onScrollChanged)
@@ -211,6 +222,43 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
     }
   }
 
+  Future<void> _openLoginAndReload() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SettingsPage(active: true, embedded: false),
+      ),
+    );
+    if (!mounted) return;
+    unawaited(_syncCollections(force: true));
+    unawaited(_loadRecentHot(reset: true, clearFirst: _hotItems.isEmpty));
+  }
+
+  Future<void> _disableMirrorAndReload() async {
+    if (_enablingMirror) return;
+    setState(() => _enablingMirror = true);
+    try {
+      await BangumiMirrorService.instance.disable();
+      if (!mounted) return;
+      try {
+        await ProviderScope.containerOf(
+          context,
+          listen: false,
+        ).read(bangumiMirrorProvider.notifier).set(false);
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _enablingMirror = false;
+        _hotError = null;
+        _hotErrorKind = _HotErrorKind.generic;
+      });
+      unawaited(_loadRecentHot(reset: true, clearFirst: true));
+    } finally {
+      if (mounted) {
+        setState(() => _enablingMirror = false);
+      }
+    }
+  }
+
   void _warmCoversPolitely(Iterable<String?> urls) {
     final list = urls.whereType<String>().toList(growable: false);
     if (list.isEmpty) return;
@@ -245,6 +293,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
   }
 
   Future<void> _bootstrap() async {
+    await _service.loadVerifiedAiringCache();
     final snap = await _service.loadCache();
     if (!mounted) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -266,6 +315,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
         snap.hotItems.map((e) => e.coverUrl),
         BangumiMirrorService.instance,
       );
+      unawaited(_service.verifyOngoingBatch(snap.hotItems));
     }
     if (snap.calendarByWeekday != null) {
       setState(() {
@@ -346,12 +396,14 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
           _hotLoading = true;
           _hotLoadingMore = false;
           _hotError = null;
+          _hotErrorKind = _HotErrorKind.generic;
         });
         _startSlowLoadTimer();
       } else if (!silentIfHasData || _hotItems.isEmpty) {
         setState(() {
           _hotLoading = true;
           _hotError = null;
+          _hotErrorKind = _HotErrorKind.generic;
         });
         _startSlowLoadTimer();
       }
@@ -364,14 +416,22 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
     try {
       if (reset) {
         if (_nsfwMode && !(await _service.hasNsfwAuthAvailable())) {
+          final hasLogin = await _service.hasAuthToken();
           if (!mounted || gen != _hotLoadGen) return;
+          _clearSlowLoadTimer();
           setState(() {
             _hotItems.clear();
             _hotTotal = 0;
             _hotServerOffset = 0;
             _hotLoading = false;
             _hotLoadingMore = false;
-            _hotError = '开启里番模式需要在「设置」中配置个人 Bangumi Token，且关闭反向代理';
+            if (!hasLogin) {
+              _hotErrorKind = _HotErrorKind.nsfwNeedsLogin;
+              _hotError = '里番模式需要登录 Bangumi 账号（支持一键登录或个人 Token）';
+            } else {
+              _hotErrorKind = _HotErrorKind.nsfwMirrorActive;
+              _hotError = '里番模式需直连 Bangumi 官方接口，请先关闭反向代理';
+            }
           });
           return;
         }
@@ -487,6 +547,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
           res.items.map((e) => e.coverUrl),
           BangumiMirrorService.instance,
         );
+        unawaited(_service.verifyOngoingBatch(res.items));
       }
     } catch (e) {
       if (!mounted || gen != _hotLoadGen) return;
@@ -597,6 +658,9 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
     const minFilteredVisible = 18;
     const maxTotal = 120;
     final now = DateTime.now();
+    if (_hotItems.isNotEmpty) {
+      unawaited(_service.verifyOngoingBatch(_hotItems));
+    }
     if (_applyAiringFilter(_hotItems, now).length >= minFilteredVisible) return;
     if (_hotTotal > 0 && _hotItems.length >= _hotTotal) return;
     if (_hotItems.length >= maxTotal) return;
@@ -1218,6 +1282,7 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
       return _buildErrorState(
         context,
         message: _hotError!,
+        errorKind: _hotErrorKind,
         onRetry: () => _loadRecentHot(reset: true),
       );
     }
@@ -1398,18 +1463,32 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
   Widget _buildErrorState(
     BuildContext context, {
     required String message,
+    _HotErrorKind errorKind = _HotErrorKind.generic,
     required VoidCallback onRetry,
   }) {
+    final isNsfwAuth = errorKind == _HotErrorKind.nsfwNeedsLogin;
+    final isNsfwMirror = errorKind == _HotErrorKind.nsfwMirrorActive;
+    final icon = isNsfwAuth
+        ? Icons.lock_outline_rounded
+        : isNsfwMirror
+        ? Icons.route_outlined
+        : Icons.cloud_off_outlined;
+    final title = isNsfwAuth
+        ? '需要登录 Bangumi 账号'
+        : isNsfwMirror
+        ? '需先关闭反向代理'
+        : '加载 Bangumi 数据失败';
+
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.cloud_off_outlined, size: 42),
+            Icon(icon, size: 42),
             const SizedBox(height: 12),
             Text(
-              '加载 Bangumi 数据失败',
+              title,
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 6),
@@ -1426,14 +1505,21 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
               runSpacing: 8,
               alignment: WrapAlignment.center,
               children: [
-                FilledButton.tonalIcon(
-                  onPressed: onRetry,
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('重试'),
-                ),
-                if (!_nsfwMode && !BangumiMirrorService.instance.enabled)
-                  OutlinedButton.icon(
-                    onPressed: _enablingMirror ? null : _enableMirrorAndReload,
+                if (isNsfwAuth) ...[
+                  FilledButton.icon(
+                    onPressed: _openLoginAndReload,
+                    icon: const Icon(Icons.login_rounded, size: 18),
+                    label: const Text('去登录'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _toggleNsfwMode,
+                    child: const Text('返回表模式'),
+                  ),
+                ] else if (isNsfwMirror) ...[
+                  FilledButton.tonalIcon(
+                    onPressed: _enablingMirror
+                        ? null
+                        : _disableMirrorAndReload,
                     icon: _enablingMirror
                         ? const SizedBox(
                             width: 16,
@@ -1441,8 +1527,33 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.route_outlined, size: 18),
-                    label: const Text('开启反向代理并重试'),
+                    label: const Text('关闭反代并重试'),
                   ),
+                  OutlinedButton(
+                    onPressed: _toggleNsfwMode,
+                    child: const Text('返回表模式'),
+                  ),
+                ] else ...[
+                  FilledButton.tonalIcon(
+                    onPressed: onRetry,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('重试'),
+                  ),
+                  if (!_nsfwMode && !BangumiMirrorService.instance.enabled)
+                    OutlinedButton.icon(
+                      onPressed: _enablingMirror
+                          ? null
+                          : _enableMirrorAndReload,
+                      icon: _enablingMirror
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.route_outlined, size: 18),
+                      label: const Text('开启反向代理并重试'),
+                    ),
+                ],
               ],
             ),
           ],

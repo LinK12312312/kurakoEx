@@ -98,7 +98,7 @@ class _MaintenancePageState extends ConsumerState<MaintenancePage> {
               ListTile(
                 leading: const Icon(Icons.delete_forever_outlined),
                 title: const Text('清空所有已下载番剧'),
-                subtitle: const Text('删除下载管理中的全部本地视频、绑定字幕和下载记录'),
+                subtitle: const Text('删除本地缓存视频、字幕与记录'),
                 onTap: _maintenanceBusy ? null : _clearAllDownloads,
               ),
             ],
@@ -109,7 +109,7 @@ class _MaintenancePageState extends ConsumerState<MaintenancePage> {
               ListTile(
                 leading: const Icon(Icons.content_copy_outlined),
                 title: const Text('疑似重复检查'),
-                subtitle: const Text('独立检查已扫描视频，不改变扫描、匹配或文件'),
+                subtitle: const Text('排查重复收录的视频文件'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: _maintenanceBusy
                     ? null
@@ -146,9 +146,7 @@ class _MaintenancePageState extends ConsumerState<MaintenancePage> {
                       )
                     : const Icon(Icons.upload_file_outlined),
                 title: const Text('导出配置'),
-                subtitle: const Text(
-                  '导出设置、Bangumi 账号、SMB 与 WebDAV 凭证；不包含下载、媒体来源和本机路径',
-                ),
+                subtitle: const Text('导出设置与账号配置（不含媒体来源与下载）'),
                 onTap: _maintenanceBusy ? null : _exportConfiguration,
               ),
               ListTile(
@@ -165,16 +163,13 @@ class _MaintenancePageState extends ConsumerState<MaintenancePage> {
               ListTile(
                 leading: const Icon(Icons.delete_sweep_outlined),
                 title: const Text('清空番剧与匹配'),
-                subtitle: const Text('清空当前番剧、剧集和匹配结果；保留媒体来源、下载与设置'),
+                subtitle: const Text('保留媒体来源、下载与设置'),
                 onTap: _maintenanceBusy ? null : _clearLibrary,
               ),
               ListTile(
                 leading: const Icon(Icons.link_off_outlined),
                 title: const Text('删除手动匹配配置'),
-                subtitle: const Text(
-                  '清除所有单独匹配 / 移出记录（番剧文件夹内的匹配文件及软件配置），'
-                  '下次扫描将恢复为自动分组',
-                ),
+                subtitle: const Text('清除手动关联与移出记录，下次扫描恢复自动分组'),
                 onTap: _maintenanceBusy ? null : _clearMatchConfig,
               ),
               ListTile(

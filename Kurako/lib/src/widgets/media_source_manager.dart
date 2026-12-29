@@ -6,11 +6,14 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show Int64List;
 import 'package:material_ui/material_ui.dart';
 
+import '../pages/magnet_offline_settings_page.dart';
 import '../pages/smb_source_wizard.dart';
 import '../pages/webdav_source_wizard.dart';
 import '../rust/api.dart' as rust;
 import '../rust/models.dart';
+import '../services/magnet_offline_settings.dart';
 import '../services/media_source.dart';
+import '../services/native_115_client.dart';
 import '../services/scan_coordinator.dart';
 import '../services/security_scope.dart';
 import '../state/providers.dart';
@@ -63,7 +66,7 @@ class _MediaSourceManagerState extends ConsumerState<MediaSourceManager> {
                 const ListTile(
                   leading: Icon(Icons.folder_copy_outlined),
                   title: Text('还没有媒体来源'),
-                  subtitle: Text('添加本地文件夹、SMB 或 WebDAV 共享后即可扫描番剧。'),
+                  subtitle: Text('添加 115 网盘、本地文件夹、SMB 或 WebDAV 共享后即可扫描番剧。'),
                 ),
               if (folders.length > 1)
                 const ListTile(
@@ -115,6 +118,16 @@ class _MediaSourceManagerState extends ConsumerState<MediaSourceManager> {
                       padding: const WidgetStatePropertyAll(EdgeInsets.all(8)),
                     ),
                     menuChildren: [
+                      MenuItemButton(
+                        style: kurakoMenuItemStyle(context),
+                        leadingIcon: const Icon(Icons.cloud_done_outlined),
+                        onPressed: sourcesBusy
+                            ? null
+                            : () {
+                                unawaited(_addCloud115Folder());
+                              },
+                        child: const Text('115 网盘直连（推荐）'),
+                      ),
                       MenuItemButton(
                         style: kurakoMenuItemStyle(context),
                         leadingIcon: const Icon(Icons.folder_outlined),
@@ -224,6 +237,75 @@ class _MediaSourceManagerState extends ConsumerState<MediaSourceManager> {
     });
   }
 
+  Future<void> _addCloud115Folder() async {
+    final settings = MagnetOfflineSettingsService.instance;
+    var cfg = await settings.load();
+    if (!mounted) return;
+    if (!hasRequired115CookieKeys(cfg.native115Cookie)) {
+      final login = await showDialog<Native115LoginResult>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => Native115QrLoginDialog(
+          initialAppType: Native115AppType.fromId(cfg.native115AppType),
+        ),
+      );
+      if (login == null || !mounted) return;
+      Native115Client.clearAllCaches();
+      cfg = cfg.copyWith(
+        native115Cookie: login.cookie,
+        native115AppType: login.appType.id,
+        native115UserName:
+            login.userName.isNotEmpty ? login.userName : login.userId,
+      );
+      await settings.save(cfg);
+      if (!mounted) return;
+    }
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (_) => CloudDirectoryPickerDialog(
+        title: '选择 115 追番目录',
+        initialPath: cfg.native115TargetRootPath,
+        client: Native115Client(cookie: cfg.native115Cookie),
+        forbidRoot: true,
+      ),
+    );
+    if (picked == null || picked == '/' || !mounted) return;
+    await _mutateSources(() async {
+      await rust.addLibraryFolder(
+        path: buildCloud115FolderUri(picked),
+        sourceType: 'cloud115',
+      );
+    });
+    if (!mounted) return;
+    final normPicked = MagnetOfflineConfig.normalizeCloudPath(picked);
+    if (MagnetOfflineConfig.normalizeCloudPath(cfg.native115TargetRootPath) !=
+        normPicked) {
+      if (MagnetOfflineConfig.normalizeCloudPath(cfg.native115TargetRootPath) ==
+          '/动画区/追番库') {
+        await settings.save(cfg.copyWith(native115TargetRootPath: normPicked));
+        _snack('已添加 115 番剧目录，并同步设为离线入库根目录');
+      } else {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text('已添加 115 目录：$normPicked'),
+              action: SnackBarAction(
+                label: '同步为离线目录',
+                onPressed: () {
+                  unawaited(
+                    settings.save(
+                      cfg.copyWith(native115TargetRootPath: normPicked),
+                    ),
+                  );
+                },
+              ),
+            ),
+          );
+      }
+    }
+  }
+
   Future<void> _addSmbFolder() async {
     final added = await Navigator.of(context).push<bool>(
       MaterialPageRoute(builder: (_) => const SmbSourceWizardPage()),
@@ -297,16 +379,21 @@ class _FolderPriorityListState extends State<_FolderPriorityList> {
       itemBuilder: (context, index) {
         final folder = _folders[index];
         final sourceIcon = switch (folder.sourceType) {
+          'cloud115' => Icons.cloud_done_outlined,
           'smb' => Icons.lan_outlined,
           'webdav' => Icons.cloud_outlined,
           _ => Icons.folder_outlined,
         };
         final sourceLabel = switch (folder.sourceType) {
+          'cloud115' => '115 网盘直连',
           'smb' => 'SMB 网络共享',
           'webdav' => 'WebDAV 网络共享',
           'saf' => 'Android 本地文件夹',
           _ => '本地文件夹',
         };
+        final displayPath = folder.sourceType == 'cloud115'
+            ? parseCloud115Uri(folder.path).cloudPath
+            : folder.path;
         return ListTile(
           key: ValueKey(folder.id),
           leading: ReorderableDragStartListener(
@@ -327,7 +414,7 @@ class _FolderPriorityListState extends State<_FolderPriorityList> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  folder.path,
+                  displayPath,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),

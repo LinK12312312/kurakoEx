@@ -7,6 +7,8 @@ import '../rust/api.dart' as rust;
 import '../rust/models.dart';
 import '../services/media_source.dart';
 import '../services/bangumi_mirror.dart';
+import '../services/magnet_offline_settings.dart';
+import '../services/native_115_client.dart';
 import '../services/security_scope.dart';
 import '../state/providers.dart';
 
@@ -215,6 +217,7 @@ class RustScanBackend implements ScanBackend {
     final source = switch (folder.sourceType) {
       'smb' => SmbMediaSource(),
       'webdav' => WebDavMediaSource(),
+      'cloud115' => Cloud115MediaSource(incremental: incremental),
       _ => SafMediaSource(),
     };
     return source.enumerate(folder.path, isCancelled: isCancelled);
@@ -233,6 +236,33 @@ class RustScanBackend implements ScanBackend {
   Future<void> claimExisting(LibraryFolder folder) async {
     await rust.claimExistingFolderFiles(folderId: folder.id);
   }
+}
+
+/// Pure helper that selects only the `cloud115` library folder(s) covering
+/// [preferredCloudPath] (same path, ancestor, or child) so single-anime offline
+/// imports do not unnecessarily re-enumerate unrelated local/SMB/WebDAV mounts.
+/// Returns an empty list when no matching folder is found (caller falls back to
+/// scanning all folders).
+List<LibraryFolder> selectTargetedScanFolders(
+  List<LibraryFolder> folders,
+  String? preferredCloudPath,
+) {
+  final raw = (preferredCloudPath ?? '').trim();
+  if (raw.isEmpty) return const [];
+  final target = MagnetOfflineConfig.normalizeCloudPath(raw).toLowerCase();
+  if (target == '/') return const [];
+
+  final matches = <LibraryFolder>[];
+  for (final f in folders) {
+    if (f.sourceType != 'cloud115') continue;
+    final folderPath = parseCloud115Uri(f.path).cloudPath.toLowerCase();
+    if (folderPath == target ||
+        target.startsWith('$folderPath/') ||
+        folderPath.startsWith('$target/')) {
+      matches.add(f);
+    }
+  }
+  return matches;
 }
 
 class ScanCoordinator extends Notifier<ScanState> {
@@ -295,7 +325,11 @@ class ScanCoordinator extends Notifier<ScanState> {
     );
   }
 
-  Future<void> start({bool incremental = true, bool clearFirst = false}) async {
+  Future<void> start({
+    bool incremental = true,
+    bool clearFirst = false,
+    String? preferredCloudPath,
+  }) async {
     if (state.running) return;
     if (!canStart()) {
       _publish(const ScanState(error: '维护操作正在进行，请完成后再扫描'));
@@ -323,8 +357,17 @@ class ScanCoordinator extends Notifier<ScanState> {
         await backend.clear();
         changed = true;
       }
+      final targeted = (incremental && !clearFirst && preferredCloudPath != null)
+          ? selectTargetedScanFolders(folders, preferredCloudPath)
+          : const <LibraryFolder>[];
+      final targetedIds = targeted.map((f) => f.id).toSet();
       for (final folder in folders) {
         if (_cancelRequested || await backend.isCancelled()) break;
+        if (targetedIds.isNotEmpty && !targetedIds.contains(folder.id)) {
+          // Preserve existing episodes in unrelated mounts without hitting I/O.
+          await backend.claimExisting(folder);
+          continue;
+        }
         _progress(
           ScanProgress(
             stage: 'enumerating',

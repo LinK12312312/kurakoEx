@@ -29,7 +29,7 @@ class KurakoNavigation extends StatelessWidget {
   final double topGap, bottomGap, bottomContentGap;
   List<(IconData?, IconData?, String, bool)> get items => [
     if (showHome) (Icons.home_outlined, Icons.home_rounded, '首页', false),
-    (null, null, 'Ani-RSS', true),
+    (null, null, '追更', true),
     ...destinations,
   ];
 

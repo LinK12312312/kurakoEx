@@ -31,9 +31,9 @@ LibraryFolder _folder(String path, {String sourceType = 'webdav'}) =>
 
 void main() {
   const cfg = MagnetOfflineConfig(
-    cd2TargetRootPath: '/115open/动画区/追番库/TV版',
+    native115TargetRootPath: '/115open/动画区/追番库/TV版',
     ovaRootPath: '/115open/动画区/追番库/剧场版',
-    cd2StagingPath: '/115open/动画区/暂存区',
+    native115StagingPath: '/115open/动画区/暂存区',
   );
 
   group('resolveAnimeDeletionPlan', () {
@@ -96,20 +96,6 @@ void main() {
 
       expect(plan.canDelete, isFalse);
       expect(plan.blockedReason, contains('smb'));
-    });
-  });
-
-  group('mapWebDavPathToCd2Candidates', () {
-    test('maps /dav path to /115open mount candidate first', () {
-      final candidates = mapWebDavPathToCd2Candidates(
-        '/dav/动画区/追番库/TV版/小林家的龙女仆 (2017)',
-        config: cfg,
-        cd2RootMounts: const ['/115open'],
-      );
-      expect(
-        candidates.first,
-        '/115open/动画区/追番库/TV版/小林家的龙女仆 (2017)',
-      );
     });
   });
 

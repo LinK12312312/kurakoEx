@@ -1,41 +1,24 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../rust/api.dart' as rust;
 import '../services/cloud_offline_client.dart';
 import '../services/magnet_offline_organizer.dart';
 import '../services/magnet_offline_settings.dart';
 import '../services/magnet_search_service.dart';
+import '../services/native_115_client.dart';
+import '../services/scan_coordinator.dart';
 import '../state/providers.dart';
 import '../ui/grouped_card.dart';
 import '../ui/page_components.dart';
-import '../ui/segmented_control.dart';
 import '../widgets/settings_scaffold.dart';
 
-/// Extracts a normalized `http(s)://host[:port]` origin from `http`, `https`,
-/// `webdav`, or `webdavs` URLs. Returns `null` if invalid or host is empty.
-String? extractWebDavOrigin(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) return null;
-  final uri = Uri.tryParse(trimmed);
-  if (uri == null || uri.host.isEmpty) return null;
-  final normalizedScheme = switch (uri.scheme.toLowerCase()) {
-    'http' || 'webdav' => 'http',
-    'https' || 'webdavs' => 'https',
-    _ => null,
-  };
-  if (normalizedScheme == null) return null;
-  final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
-  return uri.hasPort
-      ? '$normalizedScheme://$host:${uri.port}'
-      : '$normalizedScheme://$host';
-}
-
 enum MagnetOfflineSettingsSection {
-  connection('通道与目录'),
-  organize('剥离与整理'),
-  naming('命名规则'),
+  connection('115 与目录'),
+  organizeAndNaming('整理与命名'),
   sources('磁力搜索源');
 
   const MagnetOfflineSettingsSection(this.title);
@@ -64,18 +47,10 @@ class _MagnetOfflineSettingsPageState
   final _settings = MagnetOfflineSettingsService.instance;
   final _organizer = MagnetOfflineOrganizer.instance;
 
-  final _cd2UrlCtrl = TextEditingController();
-  final _cd2UserCtrl = TextEditingController();
-  final _cd2PassCtrl = TextEditingController();
-  final _cd2TokenCtrl = TextEditingController();
-
-  final _olUrlCtrl = TextEditingController();
-  final _olTokenCtrl = TextEditingController();
-  final _olToolCtrl = TextEditingController();
-
   final _folderTemplateCtrl = TextEditingController();
   final _renameTemplateCtrl = TextEditingController();
   final _movieRenameTemplateCtrl = TextEditingController();
+  final _mikanMirrorCtrl = TextEditingController();
   final _newKeywordCtrl = TextEditingController();
 
   final _folderTemplateGroup = Object();
@@ -86,7 +61,6 @@ class _MagnetOfflineSettingsPageState
   bool _dirty = false;
 
   bool _loading = true;
-  bool _obscureSecret = true;
   bool _testingConnection = false;
   CloudConnectionTestResult? _connectionResult;
 
@@ -113,16 +87,10 @@ class _MagnetOfflineSettingsPageState
   }
 
   void _applyToControllers(MagnetOfflineConfig cfg) {
-    _cd2UrlCtrl.text = cfg.cd2BaseUrl;
-    _cd2UserCtrl.text = cfg.cd2Username;
-    _cd2PassCtrl.text = cfg.cd2Password;
-    _cd2TokenCtrl.text = cfg.cd2Token;
-    _olUrlCtrl.text = cfg.openListBaseUrl;
-    _olTokenCtrl.text = cfg.openListToken;
-    _olToolCtrl.text = cfg.openListTool;
     _folderTemplateCtrl.text = cfg.folderNameTemplate;
     _renameTemplateCtrl.text = cfg.renameTemplate;
     _movieRenameTemplateCtrl.text = cfg.movieRenameTemplate;
+    _mikanMirrorCtrl.text = cfg.mikanMirrorHost;
   }
 
   @override
@@ -133,16 +101,10 @@ class _MagnetOfflineSettingsPageState
       unawaited(_settings.save(snapshot));
     }
     for (final c in [
-      _cd2UrlCtrl,
-      _cd2UserCtrl,
-      _cd2PassCtrl,
-      _cd2TokenCtrl,
-      _olUrlCtrl,
-      _olTokenCtrl,
-      _olToolCtrl,
       _folderTemplateCtrl,
       _renameTemplateCtrl,
       _movieRenameTemplateCtrl,
+      _mikanMirrorCtrl,
       _newKeywordCtrl,
     ]) {
       c.dispose();
@@ -152,15 +114,6 @@ class _MagnetOfflineSettingsPageState
 
   MagnetOfflineConfig _collectDraft() {
     return _draft.copyWith(
-      cd2BaseUrl: _cd2UrlCtrl.text.trim(),
-      cd2Username: _cd2UserCtrl.text.trim(),
-      cd2Password: _cd2PassCtrl.text,
-      cd2Token: _cd2TokenCtrl.text.trim(),
-      openListBaseUrl: _olUrlCtrl.text.trim(),
-      openListToken: _olTokenCtrl.text.trim(),
-      openListTool: _olToolCtrl.text.trim().isEmpty
-          ? '115 Cloud'
-          : _olToolCtrl.text.trim(),
       seasonSubfolder: false,
       folderNameTemplate: _folderTemplateCtrl.text.trim().isEmpty
           ? r'${title}'
@@ -172,6 +125,9 @@ class _MagnetOfflineSettingsPageState
           ? r'${title} (${year})'
           : _movieRenameTemplateCtrl.text.trim(),
       renameSubtitlesWithVideo: true,
+      mikanMirrorHost: MagnetOfflineConfig.normalizeMikanHost(
+        _mikanMirrorCtrl.text,
+      ),
     );
   }
 
@@ -198,6 +154,9 @@ class _MagnetOfflineSettingsPageState
     _dirty = false;
     final next = (override ?? _collectDraft()).copyWith(
       renameSubtitlesWithVideo: true,
+      mikanMirrorHost: MagnetOfflineConfig.normalizeMikanHost(
+        _mikanMirrorCtrl.text,
+      ),
     );
     if (mounted) {
       setState(() => _draft = next);
@@ -240,84 +199,6 @@ class _MagnetOfflineSettingsPageState
     );
     _dirty = true;
     _scheduleAutoSave();
-  }
-
-  Future<void> _reuseWebDavHost() async {
-    final activeCred = await WebDavCredentials.load();
-    final historyCreds = await WebDavCredentials.loadHistory();
-    final allCreds = <WebDavCredentials>[
-      if (activeCred.isConfigured) activeCred,
-      ...historyCreds,
-    ];
-
-    final credByOrigin = <String, WebDavCredentials>{};
-    for (final c in allCreds) {
-      final origin = extractWebDavOrigin(c.baseUrl);
-      if (origin != null) {
-        credByOrigin.putIfAbsent(origin, () => c);
-      }
-    }
-
-    String? matchedOrigin;
-    WebDavCredentials? matchedCred;
-
-    try {
-      final folders = await ref.read(foldersProvider.future);
-      for (final f in folders) {
-        final origin = extractWebDavOrigin(f.path);
-        if (origin != null) {
-          matchedOrigin = origin;
-          matchedCred = credByOrigin[origin];
-          break;
-        }
-      }
-    } catch (_) {
-      // Fall back to saved WebDAV credentials if folder list fails to load.
-    }
-
-    if (matchedOrigin == null && credByOrigin.isNotEmpty) {
-      final firstEntry = credByOrigin.entries.first;
-      matchedOrigin = firstEntry.key;
-      matchedCred = firstEntry.value;
-    }
-
-    if (matchedOrigin == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('媒体来源中未找到 WebDAV 地址，请手动填写')),
-        );
-      }
-      return;
-    }
-
-    matchedCred ??= activeCred.isConfigured ? activeCred : null;
-    final hasCreds =
-        matchedCred != null &&
-        matchedCred.authMode != 'anonymous' &&
-        (matchedCred.user.trim().isNotEmpty || matchedCred.password.isNotEmpty);
-
-    _cd2UrlCtrl.text = matchedOrigin;
-    if (hasCreds) {
-      _cd2UserCtrl.text = matchedCred.user.trim();
-      _cd2PassCtrl.text = matchedCred.password;
-    }
-
-    final next = _collectDraft().copyWith(
-      cd2BaseUrl: matchedOrigin,
-      cd2AuthMode: hasCreds ? Cd2AuthMode.password : _draft.cd2AuthMode,
-      cd2Username: hasCreds ? matchedCred.user.trim() : _draft.cd2Username,
-      cd2Password: hasCreds ? matchedCred.password : _draft.cd2Password,
-    );
-    await _saveImmediate(override: next);
-
-    if (mounted) {
-      final msg = hasCreds
-          ? '已带入 WebDAV 地址与账号：$matchedOrigin'
-          : '已填入 WebDAV 服务地址：$matchedOrigin';
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(msg)));
-    }
   }
 
   Future<void> _testConnection() async {
@@ -372,15 +253,15 @@ class _MagnetOfflineSettingsPageState
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
-          SnackBar(
-            content: Text('请先填写 ${cfg.channel.label} 地址与账号，或点右侧铅笔手动输入'),
+          const SnackBar(
+            content: Text('请先扫码登录 115 网盘，或点右侧铅笔手动输入路径'),
           ),
         );
       return;
     }
     final picked = await showDialog<String>(
       context: context,
-      builder: (_) => _CloudDirectoryPickerDialog(
+      builder: (_) => CloudDirectoryPickerDialog(
         title: title,
         initialPath: currentPath,
         client: createCloudOfflineClient(cfg),
@@ -594,17 +475,161 @@ class _MagnetOfflineSettingsPageState
     setState(() => _draft = refreshed);
   }
 
+  Future<void> _open115QrLogin() async {
+    final result = await showDialog<Native115LoginResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => Native115QrLoginDialog(
+        initialAppType: Native115AppType.fromId(_draft.native115AppType),
+      ),
+    );
+    if (result == null || !mounted) return;
+    Native115Client.clearAllCaches();
+    await _saveImmediate(
+      override: _collectDraft().copyWith(
+        native115Cookie: result.cookie,
+        native115AppType: result.appType.id,
+        native115UserName: result.userName.isNotEmpty
+            ? result.userName
+            : result.userId,
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _connectionResult = null);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            '115 已登录：${result.userName.isNotEmpty ? result.userName : result.userId}'
+            '（${result.appType.label}）',
+          ),
+        ),
+      );
+  }
+
+  Future<void> _showPaste115CookieDialog() async {
+    final ctrl = TextEditingController();
+    final raw = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('粘贴 115 Cookie'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '需包含 UID、CID、SEID 字段。凭据仅保存在本机系统安全存储中，不会明文写入配置文件。',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              maxLines: 4,
+              decoration: const InputDecoration(
+                labelText: 'Cookie',
+                hintText: 'UID=...; CID=...; SEID=...; KID=...',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('验证并保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (raw == null || raw.isEmpty || !mounted) return;
+    final norm = normalize115Cookie(raw);
+    if (!hasRequired115CookieKeys(norm)) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('Cookie 缺少 UID / CID / SEID 必要字段')),
+        );
+      return;
+    }
+    setState(() => _testingConnection = true);
+    String userName = extract115UidFromCookie(norm);
+    try {
+      final info = await Native115Client(cookie: norm).fetchAccountInfo();
+      if (info.userName.isNotEmpty) {
+        userName = info.userName;
+      } else if (info.userId.isNotEmpty) {
+        userName = info.userId;
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _testingConnection = false);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('Cookie 验证失败：$e')));
+      return;
+    }
+    Native115Client.clearAllCaches();
+    await _saveImmediate(
+      override: _collectDraft().copyWith(
+        native115Cookie: norm,
+        native115UserName: userName,
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _testingConnection = false;
+      _connectionResult = null;
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('115 Cookie 已验证并保存（$userName）')));
+  }
+
+  Future<void> _logout115() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('退出 115 登录'),
+        content: const Text('将清除本机安全存储中的 115 登录凭据与目录缓存，不会影响网盘里的文件。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('退出'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    Native115Client.clearAllCaches();
+    await _saveImmediate(
+      override: _collectDraft().copyWith(
+        native115Cookie: '',
+        native115UserName: '',
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _connectionResult = null);
+  }
+
   Widget _buildHubPage(BuildContext context) {
-    final channelName = _draft.channel == OfflineChannel.cd2
-        ? 'CloudDrive2'
-        : 'OpenList';
     final enabledSourcesCount = MagnetSearchService.allSources
         .where((s) => _draft.isSourceEnabled(s.id))
         .length;
     final totalSourcesCount = MagnetSearchService.allSources.length;
     final connSubtitle = _draft.isActiveChannelConfigured
-        ? '$channelName · ${_draft.activeTargetRootPath}'
-        : '未配置连接 · 点击设置通道与目录';
+        ? _draft.activeTargetRootPath
+        : '未登录，点击扫码登录 115';
 
     return SettingsScaffold(
       title: '磁力与离线入库',
@@ -613,11 +638,11 @@ class _MagnetOfflineSettingsPageState
         maxWidth: 840,
         children: [
           SettingsGroupCard(
-            title: '磁力与离线入库',
+            title: '网盘与追番',
             children: [
               ListTile(
                 leading: const Icon(Icons.cloud_sync_outlined),
-                title: const Text('通道与目录'),
+                title: const Text('115 与目录'),
                 subtitle: Text(
                   connSubtitle,
                   maxLines: 1,
@@ -629,31 +654,21 @@ class _MagnetOfflineSettingsPageState
               ),
               ListTile(
                 leading: const Icon(Icons.auto_fix_high_outlined),
-                title: const Text('剥离与整理'),
+                title: const Text('整理与命名'),
                 subtitle: Text(
-                  '最小 ${_draft.minVideoSizeMb} MB · ${_draft.flattenCollection ? '已开启扁平化' : '保留子目录'}',
+                  _draft.enableAutoRename ? '自动过滤杂项并按模板重命名' : '仅过滤杂项，保留原文件名',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
                 trailing: const Icon(Icons.chevron_right),
-                onTap: () =>
-                    _openSection(MagnetOfflineSettingsSection.organize),
-              ),
-              ListTile(
-                leading: const Icon(Icons.drive_file_rename_outline),
-                title: const Text('命名规则'),
-                subtitle: Text(
-                  _draft.enableAutoRename ? '文件夹、TV 剧集与剧场版模板' : '已关闭自动重命名',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                onTap: () => _openSection(
+                  MagnetOfflineSettingsSection.organizeAndNaming,
                 ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => _openSection(MagnetOfflineSettingsSection.naming),
               ),
               ListTile(
                 leading: const Icon(Icons.travel_explore_outlined),
                 title: const Text('磁力搜索源'),
-                subtitle: Text('已启用 $enabledSourcesCount / $totalSourcesCount 个搜索源'),
+                subtitle: Text('已启用 $enabledSourcesCount / $totalSourcesCount 个'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () =>
                     _openSection(MagnetOfflineSettingsSection.sources),
@@ -668,212 +683,151 @@ class _MagnetOfflineSettingsPageState
   List<Widget> _buildConnectionWidgets(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final isCd2 = _draft.channel == OfflineChannel.cd2;
+    final has115Cookie = hasRequired115CookieKeys(_draft.native115Cookie);
+    final appType = Native115AppType.fromId(_draft.native115AppType);
+    final display115Name = _draft.native115UserName.trim().isNotEmpty
+        ? _draft.native115UserName.trim()
+        : extract115UidFromCookie(_draft.native115Cookie);
     return [
       SettingsGroupCard(
-        title: '离线通道',
+        title: '115 网盘直连',
         segmented: false,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                KurakoSegmentedControl<OfflineChannel>(
-                  value: _draft.channel,
-                  segments: const [
-                    KurakoSegment(
-                      value: OfflineChannel.cd2,
-                      icon: Icons.cloud_done_outlined,
-                      label: 'CloudDrive2',
+                if (has115Cookie)
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: cs.primaryContainer.withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(12),
                     ),
-                    KurakoSegment(
-                      value: OfflineChannel.openList,
-                      icon: Icons.dns_outlined,
-                      label: 'OpenList',
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.verified_rounded,
+                          color: cs.primary,
+                          size: 22,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '已登录：${display115Name.isEmpty ? '115 用户' : display115Name}',
+                                style: theme.textTheme.titleSmall,
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                appType.label,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
+                  )
+                else
+                  Text(
+                    '扫码登录后即可离线入库、自动追番并直接播放。',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _open115QrLogin,
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: Text(has115Cookie ? '重新扫码' : '扫码登录'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _showPaste115CookieDialog,
+                      icon: const Icon(Icons.content_paste_rounded, size: 18),
+                      label: const Text('粘贴 Cookie'),
+                    ),
+                    if (has115Cookie) ...[
+                      FilledButton.tonalIcon(
+                        onPressed: _testingConnection ? null : _testConnection,
+                        icon: _testingConnection
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.verified_user_outlined,
+                                size: 18,
+                              ),
+                        label: const Text('测试连接'),
+                      ),
+                      TextButton.icon(
+                        onPressed: _logout115,
+                        icon: const Icon(Icons.logout_rounded, size: 18),
+                        label: const Text('退出'),
+                      ),
+                    ],
                   ],
-                  onChanged: (ch) {
-                    setState(() => _connectionResult = null);
-                    unawaited(
-                      _saveImmediate(
-                        override: _collectDraft().copyWith(channel: ch),
+                ),
+                ListenableBuilder(
+                  listenable: Native115RateLimiter.instance,
+                  builder: (context, _) {
+                    final limiter = Native115RateLimiter.instance;
+                    if (!limiter.isCoolingDown) {
+                      return const SizedBox.shrink();
+                    }
+                    final remMins = (limiter.remainingCooldown.inSeconds / 60)
+                        .ceil()
+                        .clamp(1, 60);
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.errorContainer.withValues(alpha: 0.65),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.shield_outlined,
+                              size: 16,
+                              color: cs.onErrorContainer,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '风控冷却中（剩余约 $remMins 分钟）：${limiter.cooldownReason ?? '频率限制'}',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: cs.onErrorContainer,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: limiter.clearCooldown,
+                              child: const Text('解除'),
+                            ),
+                          ],
+                        ),
                       ),
                     );
                   },
-                ),
-                const SizedBox(height: 14),
-                if (isCd2) ...[
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _cd2UrlCtrl,
-                          textInputAction: TextInputAction.done,
-                          decoration: const InputDecoration(
-                            labelText: 'CloudDrive2 地址',
-                            hintText: 'http://192.168.31.2:19798',
-                            border: OutlineInputBorder(),
-                          ),
-                          onChanged: (_) => _scheduleAutoSave(),
-                          onSubmitted: (_) => _commitAndDismissKeyboard(),
-                          onTapOutside: (_) => _commitAndDismissKeyboard(),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        onPressed: _reuseWebDavHost,
-                        icon: const Icon(Icons.link_rounded, size: 18),
-                        label: const Text('带入 WebDAV'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Text('鉴权方式', style: theme.textTheme.bodyMedium),
-                      const SizedBox(width: 12),
-                      ChoiceChip(
-                        label: const Text('账号密码'),
-                        selected: _draft.cd2AuthMode == Cd2AuthMode.password,
-                        onSelected: (_) => _saveImmediate(
-                          override: _collectDraft().copyWith(
-                            cd2AuthMode: Cd2AuthMode.password,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ChoiceChip(
-                        label: const Text('API Token'),
-                        selected: _draft.cd2AuthMode == Cd2AuthMode.token,
-                        onSelected: (_) => _saveImmediate(
-                          override: _collectDraft().copyWith(
-                            cd2AuthMode: Cd2AuthMode.token,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  if (_draft.cd2AuthMode == Cd2AuthMode.password) ...[
-                    TextField(
-                      controller: _cd2UserCtrl,
-                      textInputAction: TextInputAction.done,
-                      decoration: const InputDecoration(
-                        labelText: '账号（邮箱或用户名）',
-                        border: OutlineInputBorder(),
-                      ),
-                      onChanged: (_) => _scheduleAutoSave(),
-                      onSubmitted: (_) => _commitAndDismissKeyboard(),
-                      onTapOutside: (_) => _commitAndDismissKeyboard(),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _cd2PassCtrl,
-                      obscureText: _obscureSecret,
-                      textInputAction: TextInputAction.done,
-                      decoration: InputDecoration(
-                        labelText: '密码',
-                        border: const OutlineInputBorder(),
-                        suffixIcon: IconButton(
-                          icon: Icon(
-                            _obscureSecret
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
-                          ),
-                          onPressed: () =>
-                              setState(() => _obscureSecret = !_obscureSecret),
-                        ),
-                      ),
-                      onChanged: (_) => _scheduleAutoSave(),
-                      onSubmitted: (_) => _commitAndDismissKeyboard(),
-                      onTapOutside: (_) => _commitAndDismissKeyboard(),
-                    ),
-                  ] else
-                    TextField(
-                      controller: _cd2TokenCtrl,
-                      obscureText: _obscureSecret,
-                      textInputAction: TextInputAction.done,
-                      decoration: InputDecoration(
-                        labelText: 'API Token',
-                        border: const OutlineInputBorder(),
-                        suffixIcon: IconButton(
-                          icon: Icon(
-                            _obscureSecret
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
-                          ),
-                          onPressed: () =>
-                              setState(() => _obscureSecret = !_obscureSecret),
-                        ),
-                      ),
-                      onChanged: (_) => _scheduleAutoSave(),
-                      onSubmitted: (_) => _commitAndDismissKeyboard(),
-                      onTapOutside: (_) => _commitAndDismissKeyboard(),
-                    ),
-                ] else ...[
-                  TextField(
-                    controller: _olUrlCtrl,
-                    textInputAction: TextInputAction.done,
-                    decoration: const InputDecoration(
-                      labelText: 'OpenList 地址',
-                      hintText: 'http://192.168.31.2:5244',
-                      border: OutlineInputBorder(),
-                    ),
-                    onChanged: (_) => _scheduleAutoSave(),
-                    onSubmitted: (_) => _commitAndDismissKeyboard(),
-                    onTapOutside: (_) => _commitAndDismissKeyboard(),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _olTokenCtrl,
-                    obscureText: _obscureSecret,
-                    textInputAction: TextInputAction.done,
-                    decoration: InputDecoration(
-                      labelText: 'API Token',
-                      border: const OutlineInputBorder(),
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _obscureSecret
-                              ? Icons.visibility_off_outlined
-                              : Icons.visibility_outlined,
-                        ),
-                        onPressed: () =>
-                            setState(() => _obscureSecret = !_obscureSecret),
-                      ),
-                    ),
-                    onChanged: (_) => _scheduleAutoSave(),
-                    onSubmitted: (_) => _commitAndDismissKeyboard(),
-                    onTapOutside: (_) => _commitAndDismissKeyboard(),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _olToolCtrl,
-                    textInputAction: TextInputAction.done,
-                    decoration: const InputDecoration(
-                      labelText: '离线下载工具名',
-                      hintText: '115 Cloud',
-                      border: OutlineInputBorder(),
-                    ),
-                    onChanged: (_) => _scheduleAutoSave(),
-                    onSubmitted: (_) => _commitAndDismissKeyboard(),
-                    onTapOutside: (_) => _commitAndDismissKeyboard(),
-                  ),
-                ],
-                const SizedBox(height: 14),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilledButton.tonalIcon(
-                    onPressed: _testingConnection ? null : _testConnection,
-                    icon: _testingConnection
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.verified_user_outlined, size: 18),
-                    label: const Text('测试连接与配额'),
-                  ),
                 ),
                 if (_connectionResult != null) ...[
                   const SizedBox(height: 10),
@@ -903,43 +857,43 @@ class _MagnetOfflineSettingsPageState
         ],
       ),
       SettingsGroupCard(
-        title: '目录与暂存区',
+        title: '目录设置',
         children: [
+          _pathPickerTile(
+            label: '追番库根目录',
+            path: _draft.native115TargetRootPath,
+            hint: '/动画区/追番库',
+            enabled: true,
+            onChanged: (picked) => _saveImmediate(
+              override: _collectDraft().copyWith(
+                native115TargetRootPath: picked,
+              ),
+            ),
+          ),
+          if (has115Cookie)
+            _build115LibrarySyncTile(context, _draft.native115TargetRootPath),
           SwitchListTile(
-            title: const Text('启用暂存区两段式整理'),
-            subtitle: const Text('先离线至暂存目录，整理完成后再移入追番库'),
+            title: const Text('离线暂存区'),
+            subtitle: const Text('先离线整理，再移入追番库'),
             value: _draft.useStagingFolder,
             onChanged: (v) => _saveImmediate(
               override: _collectDraft().copyWith(useStagingFolder: v),
             ),
           ),
-          _pathPickerTile(
-            label: '暂存区目录',
-            path: isCd2 ? _draft.cd2StagingPath : _draft.openListStagingPath,
-            hint: isCd2 ? '/115open/动画区/暂存区' : '/115/动画区/暂存区',
-            enabled: _draft.useStagingFolder,
-            onChanged: (picked) => _saveImmediate(
-              override: isCd2
-                  ? _collectDraft().copyWith(cd2StagingPath: picked)
-                  : _collectDraft().copyWith(openListStagingPath: picked),
+          if (_draft.useStagingFolder)
+            _pathPickerTile(
+              label: '暂存区目录',
+              path: _draft.native115StagingPath,
+              hint: '/动画区/暂存区',
+              enabled: true,
+              onChanged: (picked) => _saveImmediate(
+                override: _collectDraft().copyWith(
+                  native115StagingPath: picked,
+                ),
+              ),
             ),
-          ),
-          _pathPickerTile(
-            label: '追番库根目录',
-            path: isCd2
-                ? _draft.cd2TargetRootPath
-                : _draft.openListTargetRootPath,
-            hint: isCd2 ? '/115open/动画区/追番库' : '/115/动画区/追番库',
-            enabled: true,
-            onChanged: (picked) => _saveImmediate(
-              override: isCd2
-                  ? _collectDraft().copyWith(cd2TargetRootPath: picked)
-                  : _collectDraft().copyWith(openListTargetRootPath: picked),
-            ),
-          ),
           SwitchListTile(
-            title: const Text('剧场版 / OVA 独立目录'),
-            subtitle: const Text('自动归入单独目录，不创建 Season 子层'),
+            title: const Text('剧场版 / OVA 单独存放'),
             value: _draft.separateOvaDir,
             onChanged: (v) => _saveImmediate(
               override: _collectDraft().copyWith(separateOvaDir: v),
@@ -949,7 +903,7 @@ class _MagnetOfflineSettingsPageState
             _pathPickerTile(
               label: '剧场版 / OVA 根目录',
               path: _draft.ovaRootPath,
-              hint: '/115open/动画区/追番库/剧场版',
+              hint: '/动画区/追番库/剧场版',
               enabled: true,
               onChanged: (picked) => _saveImmediate(
                 override: _collectDraft().copyWith(ovaRootPath: picked),
@@ -960,289 +914,75 @@ class _MagnetOfflineSettingsPageState
     ];
   }
 
-  List<Widget> _buildOrganizeWidgets(BuildContext context) {
+  Widget _build115LibrarySyncTile(BuildContext context, String targetPath) {
+    final normTarget = MagnetOfflineConfig.normalizeCloudPath(targetPath);
+    final foldersAsync = ref.watch(foldersProvider);
+    final folders = foldersAsync.asData?.value ?? const [];
+    String? matchedFolderPath;
+    for (final f in folders) {
+      if (f.sourceType != 'cloud115') continue;
+      final fp = parseCloud115Uri(f.path).cloudPath;
+      if (fp.toLowerCase() == normTarget.toLowerCase() ||
+          normTarget.toLowerCase().startsWith('${fp.toLowerCase()}/')) {
+        matchedFolderPath = fp;
+        break;
+      }
+    }
+    final cs = Theme.of(context).colorScheme;
+    if (matchedFolderPath != null) {
+      return ListTile(
+        dense: true,
+        leading: Icon(Icons.check_circle_rounded, color: cs.primary, size: 20),
+        title: const Text('已添加到番剧库'),
+        subtitle: Text(matchedFolderPath),
+      );
+    }
+    return ListTile(
+      dense: true,
+      leading: Icon(Icons.link_off_rounded, color: cs.tertiary, size: 20),
+      title: const Text('尚未添加到番剧库'),
+      trailing: FilledButton.tonalIcon(
+        onPressed: normTarget == '/'
+            ? null
+            : () async {
+                try {
+                  await rust.addLibraryFolder(
+                    path: buildCloud115FolderUri(normTarget),
+                    sourceType: 'cloud115',
+                  );
+                  ref.invalidate(foldersProvider);
+                  unawaited(
+                    ref
+                        .read(scanCoordinatorProvider.notifier)
+                        .start(
+                          incremental: true,
+                          preferredCloudPath: normTarget,
+                        ),
+                  );
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('已将 $normTarget 添加到番剧库并开始扫描')),
+                  );
+                } catch (e) {
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('添加失败：$e')),
+                  );
+                }
+              },
+        icon: const Icon(Icons.add_rounded, size: 16),
+        label: const Text('一键添加并扫描'),
+      ),
+    );
+  }
+
+  List<Widget> _buildOrganizeAndNamingWidgets(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     const minSizePresets = [10, 30, 50, 100];
     final isCustomMinSize = !minSizePresets.contains(_draft.minVideoSizeMb);
     const pollPresets = [3, 4, 6, 10];
     final isCustomPoll = !pollPresets.contains(_draft.pollIntervalSeconds);
-
-    return [
-      SettingsGroupCard(
-        title: '文件筛选',
-        children: [
-          SwitchListTile(
-            title: const Text('仅保留视频与字幕'),
-            subtitle: const Text('自动剥离图片、文本、音轨与 NFO 等杂项'),
-            value: _draft.keepOnlyVideoAndSubtitle,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(keepOnlyVideoAndSubtitle: v),
-            ),
-          ),
-          SwitchListTile(
-            title: const Text('保留字体包与字体'),
-            subtitle: const Text('保留 Fonts 压缩包及 ttf / otf / ttc'),
-            value: _draft.keepFontArchives,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(keepFontArchives: v),
-            ),
-          ),
-          SwitchListTile(
-            title: const Text('过滤非正片与广告'),
-            subtitle: const Text('跳过 NCOP、NCED、PV、CM、Scans 与 Menu'),
-            value: _draft.stripExtrasAndAds,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(stripExtrasAndAds: v),
-            ),
-          ),
-          if (_draft.stripExtrasAndAds) ...[
-            SwitchListTile(
-              title: const Text('保留 SP / OVA / 特典'),
-              value: _draft.keepSpAndOva,
-              onChanged: (v) => _saveImmediate(
-                override: _collectDraft().copyWith(keepSpAndOva: v),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('排除关键词', style: theme.textTheme.bodyMedium),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final kw in _draft.excludeKeywords)
-                        InputChip(
-                          label: Text(kw),
-                          onDeleted: () {
-                            final next = [..._draft.excludeKeywords]
-                              ..remove(kw);
-                            unawaited(
-                              _saveImmediate(
-                                override: _collectDraft().copyWith(
-                                  excludeKeywords: next,
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _newKeywordCtrl,
-                          textInputAction: TextInputAction.done,
-                          decoration: const InputDecoration(
-                            labelText: '添加排除词',
-                            hintText: '例如：IV、Preview、Commentary',
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                          onSubmitted: (_) async {
-                            await _addExcludeKeyword();
-                            _commitAndDismissKeyboard();
-                          },
-                          onTapOutside: (_) => _commitAndDismissKeyboard(),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton.tonal(
-                        onPressed: _addExcludeKeyword,
-                        child: const Text('添加'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('最小视频体积', style: theme.textTheme.bodyMedium),
-                const SizedBox(height: 2),
-                Text(
-                  '仅过滤小体积视频，外挂字幕不受影响',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    for (final mb in minSizePresets)
-                      ChoiceChip(
-                        label: Text('$mb MB'),
-                        selected: _draft.minVideoSizeMb == mb,
-                        showCheckmark: false,
-                        onSelected: (_) => _saveImmediate(
-                          override: _collectDraft().copyWith(
-                            minVideoSizeMb: mb,
-                          ),
-                        ),
-                      ),
-                    ChoiceChip(
-                      label: Text(
-                        isCustomMinSize
-                            ? '自定义 (${_draft.minVideoSizeMb} MB)'
-                            : '自定义',
-                      ),
-                      selected: isCustomMinSize,
-                      showCheckmark: false,
-                      onSelected: (_) async {
-                        final v = await _promptCustomInt(
-                          title: '最小视频体积',
-                          currentValue: _draft.minVideoSizeMb,
-                          suffix: 'MB',
-                          min: 0,
-                          max: 2000,
-                        );
-                        if (v != null && mounted) {
-                          await _saveImmediate(
-                            override: _collectDraft().copyWith(
-                              minVideoSizeMb: v,
-                            ),
-                          );
-                        }
-                      },
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-      SettingsGroupCard(
-        title: '入库与清理',
-        children: [
-          SwitchListTile(
-            title: const Text('合集目录扁平化'),
-            subtitle: const Text('正片与外挂字幕放到同一层级，便于自动匹配'),
-            value: _draft.flattenCollection,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(flattenCollection: v),
-            ),
-          ),
-          SwitchListTile(
-            title: const Text('多季 / 上下部合集入库前确认'),
-            subtitle: const Text('关闭后高置信度合集将自动按季或篇拆分入库'),
-            value: _draft.confirmMultiSeasonOrganize,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(
-                confirmMultiSeasonOrganize: v,
-              ),
-            ),
-          ),
-          SwitchListTile(
-            title: const Text('整理完成后清理暂存目录'),
-            value: _draft.cleanStagingAfterOrganize,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(cleanStagingAfterOrganize: v),
-            ),
-          ),
-          SwitchListTile(
-            title: const Text('整理完成后清除云端离线记录'),
-            subtitle: const Text('仅清理任务记录，不删除网盘文件'),
-            value: _draft.removeCompletedOfflineTask,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(
-                removeCompletedOfflineTask: v,
-              ),
-            ),
-          ),
-        ],
-      ),
-      SettingsGroupCard(
-        title: '轮询与扫描',
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('离线状态轮询间隔', style: theme.textTheme.bodyMedium),
-                const SizedBox(height: 2),
-                Text(
-                  '建议不低于 4 秒，避免触发 115 频率限制',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    for (final sec in pollPresets)
-                      ChoiceChip(
-                        label: Text('$sec 秒'),
-                        selected: _draft.pollIntervalSeconds == sec,
-                        showCheckmark: false,
-                        onSelected: (_) => _saveImmediate(
-                          override: _collectDraft().copyWith(
-                            pollIntervalSeconds: sec,
-                          ),
-                        ),
-                      ),
-                    ChoiceChip(
-                      label: Text(
-                        isCustomPoll
-                            ? '自定义 (${_draft.pollIntervalSeconds} 秒)'
-                            : '自定义',
-                      ),
-                      selected: isCustomPoll,
-                      showCheckmark: false,
-                      onSelected: (_) async {
-                        final v = await _promptCustomInt(
-                          title: '离线状态轮询间隔',
-                          currentValue: _draft.pollIntervalSeconds,
-                          suffix: '秒',
-                          min: 3,
-                          max: 30,
-                        );
-                        if (v != null && mounted) {
-                          await _saveImmediate(
-                            override: _collectDraft().copyWith(
-                              pollIntervalSeconds: v,
-                            ),
-                          );
-                        }
-                      },
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          SwitchListTile(
-            title: const Text('入库后自动增量扫描番剧库'),
-            value: _draft.autoScanLibraryAfterOrganize,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(
-                autoScanLibraryAfterOrganize: v,
-              ),
-            ),
-          ),
-        ],
-      ),
-    ];
-  }
-
-  List<Widget> _buildNamingWidgets(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
     const maxLenPresets = [80, 120, 160];
     final isCustomLen = !maxLenPresets.contains(_draft.maxFileNameLength);
     const folderTokens = <({String label, String token, bool autoSpace})>[
@@ -1299,6 +1039,36 @@ class _MagnetOfflineSettingsPageState
 
     return [
       SettingsGroupCard(
+        title: '基础整理',
+        children: [
+          SwitchListTile(
+            title: const Text('仅保留视频与字幕'),
+            subtitle: const Text('自动跳过图片、文本与 NFO 等杂项'),
+            value: _draft.keepOnlyVideoAndSubtitle,
+            onChanged: (v) => _saveImmediate(
+              override: _collectDraft().copyWith(keepOnlyVideoAndSubtitle: v),
+            ),
+          ),
+          SwitchListTile(
+            title: const Text('过滤非正片与广告'),
+            subtitle: const Text('跳过 NCOP、NCED、PV、CM 与 Menu'),
+            value: _draft.stripExtrasAndAds,
+            onChanged: (v) => _saveImmediate(
+              override: _collectDraft().copyWith(stripExtrasAndAds: v),
+            ),
+          ),
+          SwitchListTile(
+            title: const Text('入库后自动扫描番剧库'),
+            value: _draft.autoScanLibraryAfterOrganize,
+            onChanged: (v) => _saveImmediate(
+              override: _collectDraft().copyWith(
+                autoScanLibraryAfterOrganize: v,
+              ),
+            ),
+          ),
+        ],
+      ),
+      SettingsGroupCard(
         title: '文件夹命名',
         segmented: false,
         children: [
@@ -1307,13 +1077,6 @@ class _MagnetOfflineSettingsPageState
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  '点击下方按钮插入变量，使用 / 可分出子目录',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   runSpacing: 6,
@@ -1370,13 +1133,13 @@ class _MagnetOfflineSettingsPageState
         ],
       ),
       SettingsGroupCard(
-        title: 'TV 剧集命名',
+        title: '剧集与剧场版命名',
         segmented: false,
         children: [
           SwitchListTile(
             contentPadding: const EdgeInsets.symmetric(horizontal: 16),
             title: const Text('启用自动重命名'),
-            subtitle: const Text('外挂字幕自动跟随视频命名并保留语言后缀'),
+            subtitle: const Text('外挂字幕自动跟随视频命名'),
             value: _draft.enableAutoRename,
             onChanged: (v) => _saveImmediate(
               override: _collectDraft().copyWith(enableAutoRename: v),
@@ -1388,6 +1151,14 @@ class _MagnetOfflineSettingsPageState
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  Text(
+                    'TV 剧集',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: cs.primary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
@@ -1396,7 +1167,8 @@ class _MagnetOfflineSettingsPageState
                         ChoiceChip(
                           label: Text(preset.label),
                           selected:
-                              _renameTemplateCtrl.text.trim() == preset.template,
+                              _renameTemplateCtrl.text.trim() ==
+                              preset.template,
                           onSelected: (_) {
                             _renameTemplateCtrl.text = preset.template;
                             unawaited(_saveImmediate());
@@ -1438,28 +1210,15 @@ class _MagnetOfflineSettingsPageState
                   ),
                   const SizedBox(height: 8),
                   previewBox(_renameTemplateCtrl, () => '预览：${_previewRename()}'),
-                ],
-              ),
-            ),
-        ],
-      ),
-      if (_draft.enableAutoRename)
-        SettingsGroupCard(
-          title: '剧场版命名',
-          segmented: false,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
+                  const SizedBox(height: 16),
                   Text(
-                    '用于剧场版与单集 OVA，多集 OVA 自动保留集数',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
+                    '剧场版 / 单集 OVA',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: cs.primary,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
@@ -1517,114 +1276,336 @@ class _MagnetOfflineSettingsPageState
                 ],
               ),
             ),
-          ],
-        ),
+        ],
+      ),
       SettingsGroupCard(
-        title: '通用选项',
+        title: '高级选项',
         children: [
-          SwitchListTile(
-            title: const Text('剔除标题年份与 TMDB 标签'),
-            value: _draft.stripYearAndIdsFromTitle,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(stripYearAndIdsFromTitle: v),
-            ),
-          ),
-          SwitchListTile(
-            title: const Text('跳过总集篇（.5 集）'),
-            value: _draft.skipHalfEpisodes,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(skipHalfEpisodes: v),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          Theme(
+            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+            child: ExpansionTile(
+              initiallyExpanded: false,
+              leading: const Icon(Icons.tune_rounded),
+              title: const Text('高级过滤、清理与命名'),
+              subtitle: const Text('默认配置已够用，按需微调'),
               children: [
-                Text('最大文件名长度', style: theme.textTheme.bodyMedium),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    for (final len in maxLenPresets)
-                      ChoiceChip(
-                        label: Text('$len'),
-                        selected: _draft.maxFileNameLength == len,
-                        showCheckmark: false,
-                        onSelected: (_) => _saveImmediate(
-                          override: _collectDraft().copyWith(
-                            maxFileNameLength: len,
-                          ),
+                SwitchListTile(
+                  title: const Text('保留字体包与字体'),
+                  value: _draft.keepFontArchives,
+                  onChanged: (v) => _saveImmediate(
+                    override: _collectDraft().copyWith(keepFontArchives: v),
+                  ),
+                ),
+                if (_draft.stripExtrasAndAds) ...[
+                  SwitchListTile(
+                    title: const Text('保留 SP / OVA / 特典'),
+                    value: _draft.keepSpAndOva,
+                    onChanged: (v) => _saveImmediate(
+                      override: _collectDraft().copyWith(keepSpAndOva: v),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('排除关键词', style: theme.textTheme.bodyMedium),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final kw in _draft.excludeKeywords)
+                              InputChip(
+                                label: Text(kw),
+                                onDeleted: () {
+                                  final next = [..._draft.excludeKeywords]
+                                    ..remove(kw);
+                                  unawaited(
+                                    _saveImmediate(
+                                      override: _collectDraft().copyWith(
+                                        excludeKeywords: next,
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                          ],
                         ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _newKeywordCtrl,
+                                textInputAction: TextInputAction.done,
+                                decoration: const InputDecoration(
+                                  labelText: '添加排除词',
+                                  hintText: '例如：IV、Preview',
+                                  isDense: true,
+                                  border: OutlineInputBorder(),
+                                ),
+                                onSubmitted: (_) async {
+                                  await _addExcludeKeyword();
+                                  _commitAndDismissKeyboard();
+                                },
+                                onTapOutside: (_) =>
+                                    _commitAndDismissKeyboard(),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton.tonal(
+                              onPressed: _addExcludeKeyword,
+                              child: const Text('添加'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('最小视频体积', style: theme.textTheme.bodyMedium),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          for (final mb in minSizePresets)
+                            ChoiceChip(
+                              label: Text('$mb MB'),
+                              selected: _draft.minVideoSizeMb == mb,
+                              showCheckmark: false,
+                              onSelected: (_) => _saveImmediate(
+                                override: _collectDraft().copyWith(
+                                  minVideoSizeMb: mb,
+                                ),
+                              ),
+                            ),
+                          ChoiceChip(
+                            label: Text(
+                              isCustomMinSize
+                                  ? '自定义 (${_draft.minVideoSizeMb} MB)'
+                                  : '自定义',
+                            ),
+                            selected: isCustomMinSize,
+                            showCheckmark: false,
+                            onSelected: (_) async {
+                              final v = await _promptCustomInt(
+                                title: '最小视频体积',
+                                currentValue: _draft.minVideoSizeMb,
+                                suffix: 'MB',
+                                min: 0,
+                                max: 2000,
+                              );
+                              if (v != null && mounted) {
+                                await _saveImmediate(
+                                  override: _collectDraft().copyWith(
+                                    minVideoSizeMb: v,
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                        ],
                       ),
-                    ChoiceChip(
-                      label: Text(
-                        isCustomLen
-                            ? '自定义 (${_draft.maxFileNameLength})'
-                            : '自定义',
+                    ],
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('合集目录扁平化'),
+                  subtitle: const Text('视频与外挂字幕放到同一层级'),
+                  value: _draft.flattenCollection,
+                  onChanged: (v) => _saveImmediate(
+                    override: _collectDraft().copyWith(flattenCollection: v),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('多季 / 上下部合集入库前确认'),
+                  value: _draft.confirmMultiSeasonOrganize,
+                  onChanged: (v) => _saveImmediate(
+                    override: _collectDraft().copyWith(
+                      confirmMultiSeasonOrganize: v,
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('整理后清理暂存目录'),
+                  value: _draft.cleanStagingAfterOrganize,
+                  onChanged: (v) => _saveImmediate(
+                    override: _collectDraft().copyWith(
+                      cleanStagingAfterOrganize: v,
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('整理后清除云端离线记录'),
+                  subtitle: const Text('仅清理任务记录，不删除网盘文件'),
+                  value: _draft.removeCompletedOfflineTask,
+                  onChanged: (v) => _saveImmediate(
+                    override: _collectDraft().copyWith(
+                      removeCompletedOfflineTask: v,
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('剔除标题年份与 TMDB 标签'),
+                  value: _draft.stripYearAndIdsFromTitle,
+                  onChanged: (v) => _saveImmediate(
+                    override: _collectDraft().copyWith(
+                      stripYearAndIdsFromTitle: v,
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('跳过总集篇（.5 集）'),
+                  value: _draft.skipHalfEpisodes,
+                  onChanged: (v) => _saveImmediate(
+                    override: _collectDraft().copyWith(skipHalfEpisodes: v),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('离线轮询间隔', style: theme.textTheme.bodyMedium),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          for (final sec in pollPresets)
+                            ChoiceChip(
+                              label: Text('$sec 秒'),
+                              selected: _draft.pollIntervalSeconds == sec,
+                              showCheckmark: false,
+                              onSelected: (_) => _saveImmediate(
+                                override: _collectDraft().copyWith(
+                                  pollIntervalSeconds: sec,
+                                ),
+                              ),
+                            ),
+                          ChoiceChip(
+                            label: Text(
+                              isCustomPoll
+                                  ? '自定义 (${_draft.pollIntervalSeconds} 秒)'
+                                  : '自定义',
+                            ),
+                            selected: isCustomPoll,
+                            showCheckmark: false,
+                            onSelected: (_) async {
+                              final v = await _promptCustomInt(
+                                title: '离线轮询间隔',
+                                currentValue: _draft.pollIntervalSeconds,
+                                suffix: '秒',
+                                min: 3,
+                                max: 30,
+                              );
+                              if (v != null && mounted) {
+                                await _saveImmediate(
+                                  override: _collectDraft().copyWith(
+                                    pollIntervalSeconds: v,
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                        ],
                       ),
-                      selected: isCustomLen,
-                      showCheckmark: false,
-                      onSelected: (_) async {
-                        final v = await _promptCustomInt(
-                          title: '最大文件名长度',
-                          currentValue: _draft.maxFileNameLength,
-                          suffix: '字符',
-                          min: 40,
-                          max: 240,
-                        );
-                        if (v != null && mounted) {
-                          await _saveImmediate(
-                            override: _collectDraft().copyWith(
-                              maxFileNameLength: v,
+                      const SizedBox(height: 14),
+                      Text('最大文件名长度', style: theme.textTheme.bodyMedium),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          for (final len in maxLenPresets)
+                            ChoiceChip(
+                              label: Text('$len'),
+                              selected: _draft.maxFileNameLength == len,
+                              showCheckmark: false,
+                              onSelected: (_) => _saveImmediate(
+                                override: _collectDraft().copyWith(
+                                  maxFileNameLength: len,
+                                ),
+                              ),
+                            ),
+                          ChoiceChip(
+                            label: Text(
+                              isCustomLen
+                                  ? '自定义 (${_draft.maxFileNameLength})'
+                                  : '自定义',
+                            ),
+                            selected: isCustomLen,
+                            showCheckmark: false,
+                            onSelected: (_) async {
+                              final v = await _promptCustomInt(
+                                title: '最大文件名长度',
+                                currentValue: _draft.maxFileNameLength,
+                                suffix: '字符',
+                                min: 40,
+                                max: 240,
+                              );
+                              if (v != null && mounted) {
+                                await _saveImmediate(
+                                  override: _collectDraft().copyWith(
+                                    maxFileNameLength: v,
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      DropdownButtonFormField<OfflineConflictPolicy>(
+                        initialValue: _draft.conflictPolicy,
+                        decoration: const InputDecoration(
+                          labelText: '同名冲突策略',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: [
+                          for (final p in OfflineConflictPolicy.values)
+                            DropdownMenuItem(value: p, child: Text(p.label)),
+                        ],
+                        onChanged: (v) {
+                          if (v == null) return;
+                          unawaited(
+                            _saveImmediate(
+                              override: _collectDraft().copyWith(
+                                conflictPolicy: v,
+                              ),
                             ),
                           );
-                        }
-                      },
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                DropdownButtonFormField<OfflineConflictPolicy>(
-                  initialValue: _draft.conflictPolicy,
-                  decoration: const InputDecoration(
-                    labelText: '同名冲突策略',
-                    border: OutlineInputBorder(),
-                  ),
-                  items: [
-                    for (final p in OfflineConflictPolicy.values)
-                      DropdownMenuItem(value: p, child: Text(p.label)),
-                  ],
-                  onChanged: (v) {
-                    if (v == null) return;
-                    unawaited(
-                      _saveImmediate(
-                        override: _collectDraft().copyWith(conflictPolicy: v),
+                        },
                       ),
+                    ],
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.restore_rounded),
+                  title: const Text('恢复默认整理与命名规则'),
+                  onTap: () async {
+                    await _settings.resetOrganizeDefaults();
+                    final next = _settings.config.copyWith(
+                      renameSubtitlesWithVideo: true,
                     );
+                    _applyToControllers(next);
+                    setState(() => _draft = next);
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已恢复默认整理与命名规则')),
+                      );
+                    }
                   },
                 ),
               ],
             ),
-          ),
-          ListTile(
-            leading: const Icon(Icons.restore_rounded),
-            title: const Text('恢复默认整理与命名规则'),
-            subtitle: const Text('不会清除已配置的通道账号'),
-            onTap: () async {
-              await _settings.resetOrganizeDefaults();
-              final next = _settings.config.copyWith(
-                renameSubtitlesWithVideo: true,
-              );
-              _applyToControllers(next);
-              setState(() => _draft = next);
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('已恢复默认整理与命名规则')),
-                );
-              }
-            },
           ),
         ],
       ),
@@ -1704,27 +1685,39 @@ class _MagnetOfflineSettingsPageState
 
     return [
       SettingsGroupCard(
-        title: '连通性检测',
+        title: '蜜柑计划订阅源',
         children: [
-          ListTile(
-            title: const Text('并行查询与去重'),
-            subtitle: const Text('搜索时自动按 InfoHash 合并重复结果'),
-            trailing: FilledButton.tonalIcon(
-              onPressed: _testingSources ? null : _testAllSources,
-              icon: _testingSources
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.network_check_rounded, size: 18),
-              label: const Text('测速'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+            child: TextField(
+              controller: _mikanMirrorCtrl,
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.done,
+              onChanged: (_) => _scheduleAutoSave(),
+              onSubmitted: (_) => _commitAndDismissKeyboard(),
+              decoration: const InputDecoration(
+                labelText: '镜像地址（可选）',
+                hintText: '留空自动在官方域名间切换',
+                floatingLabelBehavior: FloatingLabelBehavior.always,
+                border: OutlineInputBorder(),
+              ),
             ),
           ),
         ],
       ),
       SettingsGroupCard(
         title: '常规搜索源',
+        trailing: FilledButton.tonalIcon(
+          onPressed: _testingSources ? null : _testAllSources,
+          icon: _testingSources
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.network_check_rounded, size: 16),
+          label: const Text('测速'),
+        ),
         children: [for (final src in normalSources) buildSourceTile(src)],
       ),
       if (nsfwSources.isNotEmpty)
@@ -1755,8 +1748,8 @@ class _MagnetOfflineSettingsPageState
       MagnetOfflineSettingsSection.connection => _buildConnectionWidgets(
         context,
       ),
-      MagnetOfflineSettingsSection.organize => _buildOrganizeWidgets(context),
-      MagnetOfflineSettingsSection.naming => _buildNamingWidgets(context),
+      MagnetOfflineSettingsSection.organizeAndNaming =>
+        _buildOrganizeAndNamingWidgets(context),
       MagnetOfflineSettingsSection.sources => _buildSourcesWidgets(context),
     };
 
@@ -1816,24 +1809,27 @@ class _TemplateTokenPill extends StatelessWidget {
   }
 }
 
-class _CloudDirectoryPickerDialog extends StatefulWidget {
-  const _CloudDirectoryPickerDialog({
+class CloudDirectoryPickerDialog extends StatefulWidget {
+  const CloudDirectoryPickerDialog({
+    super.key,
     required this.title,
     required this.initialPath,
     required this.client,
+    this.forbidRoot = false,
   });
 
   final String title;
   final String initialPath;
   final CloudOfflineClient client;
+  final bool forbidRoot;
 
   @override
-  State<_CloudDirectoryPickerDialog> createState() =>
+  State<CloudDirectoryPickerDialog> createState() =>
       _CloudDirectoryPickerDialogState();
 }
 
 class _CloudDirectoryPickerDialogState
-    extends State<_CloudDirectoryPickerDialog> {
+    extends State<CloudDirectoryPickerDialog> {
   late String _currentPath;
   List<CloudFileEntry> _dirs = const [];
   bool _loading = true;
@@ -2063,11 +2059,222 @@ class _CloudDirectoryPickerDialogState
           child: const Text('取消'),
         ),
         FilledButton.icon(
-          onPressed: _loading
+          onPressed: (_loading || (widget.forbidRoot && _currentPath == '/'))
               ? null
               : () => Navigator.of(context).pop(_currentPath),
           icon: const Icon(Icons.check, size: 18),
-          label: const Text('选择此目录'),
+          label: Text(
+            widget.forbidRoot && _currentPath == '/'
+                ? '请选择具体子目录'
+                : '选择此目录',
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class Native115QrLoginDialog extends StatefulWidget {
+  const Native115QrLoginDialog({super.key, required this.initialAppType});
+
+  final Native115AppType initialAppType;
+
+  @override
+  State<Native115QrLoginDialog> createState() => _Native115QrLoginDialogState();
+}
+
+class _Native115QrLoginDialogState extends State<Native115QrLoginDialog> {
+  late Native115AppType _appType = widget.initialAppType;
+  Native115QrSession? _session;
+  List<int>? _qrBytes;
+  bool _loading = true;
+  String _statusText = '正在获取二维码…';
+  String? _error;
+  int _gen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_startQr());
+  }
+
+  @override
+  void dispose() {
+    _gen++;
+    super.dispose();
+  }
+
+  Future<void> _startQr() async {
+    final myGen = ++_gen;
+    setState(() {
+      _loading = true;
+      _error = null;
+      _qrBytes = null;
+      _session = null;
+      _statusText = '正在获取二维码…';
+    });
+    try {
+      final session = await Native115QrAuth.start(_appType);
+      final bytes = await Native115QrAuth.fetchQrImageBytes(session);
+      if (!mounted || myGen != _gen) return;
+      setState(() {
+        _session = session;
+        _qrBytes = bytes;
+        _loading = false;
+        _statusText = '请使用手机 115 App 扫描二维码';
+      });
+      unawaited(_pollLoop(myGen, session));
+    } catch (e) {
+      if (!mounted || myGen != _gen) return;
+      setState(() {
+        _loading = false;
+        _error = '$e';
+      });
+    }
+  }
+
+  Future<void> _pollLoop(int myGen, Native115QrSession session) async {
+    while (mounted && myGen == _gen) {
+      try {
+        final res = await Native115QrAuth.poll(session);
+        if (!mounted || myGen != _gen) return;
+        if (res.state == Native115QrPollState.confirmed) {
+          setState(() => _statusText = '已确认登录，正在换取凭据…');
+          final login = await Native115QrAuth.exchangeCookie(session);
+          if (!mounted || myGen != _gen) return;
+          Navigator.of(context).pop(login);
+          return;
+        }
+        if (res.state == Native115QrPollState.expired ||
+            res.state == Native115QrPollState.cancelled) {
+          setState(() {
+            _error = res.message.isNotEmpty ? res.message : '二维码已失效，请刷新';
+          });
+          return;
+        }
+        setState(() {
+          _statusText = res.state == Native115QrPollState.scanned
+              ? (res.message.isNotEmpty ? res.message : '已扫码，请在手机上点击确认登录')
+              : '请使用手机 115 App 扫描二维码';
+        });
+      } catch (e) {
+        if (!mounted || myGen != _gen) return;
+        // Brief pause before retrying long-poll on transient glitch.
+        await Future<void>.delayed(const Duration(seconds: 2));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final bytes = _qrBytes;
+    return AlertDialog(
+      title: const Text('扫码登录 115 网盘'),
+      content: SizedBox(
+        width: 340,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final t in Native115AppType.values)
+                  ChoiceChip(
+                    label: Text(t.label, style: const TextStyle(fontSize: 12)),
+                    selected: _appType == t,
+                    onSelected: (sel) {
+                      if (!sel || _appType == t) return;
+                      setState(() => _appType = t);
+                      unawaited(_startQr());
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _appType.hint,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Center(
+              child: Container(
+                width: 216,
+                height: 216,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: cs.outlineVariant),
+                ),
+                child: _loading
+                    ? const Center(child: CircularProgressIndicator())
+                    : _error != null
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.qr_code_2_rounded,
+                              size: 40,
+                              color: cs.error,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _error!,
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: cs.error,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : bytes != null
+                    ? Image.memory(
+                        Uint8List.fromList(bytes),
+                        width: 200,
+                        height: 200,
+                        fit: BoxFit.contain,
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              _error ?? _statusText,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: _error != null ? cs.error : cs.onSurfaceVariant,
+              ),
+            ),
+            if (_session != null && _error == null) ...[
+              const SizedBox(height: 6),
+              Text(
+                '提示：如开启了代理，建议将 *.115.com 设为直连以免 IP 变动掉线。',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                  fontSize: 11,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _startQr,
+          child: const Text('刷新二维码'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
         ),
       ],
     );

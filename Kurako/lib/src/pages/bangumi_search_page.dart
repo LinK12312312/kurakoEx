@@ -1,16 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/bangumi_discovery_service.dart';
 import '../services/bangumi_mirror.dart';
 import '../services/cover_repository.dart';
+import '../state/providers.dart';
 import '../widgets/discovery_poster_card.dart';
 import '../widgets/dismissible_hint_banner.dart';
 import '../widgets/nsfw_mode_icon.dart';
 import 'bangumi_subject_detail_page.dart';
+import 'settings_page.dart';
 
 /// Popular Bangumi user tags ordered by community usage (Kazumi-style quick picks).
 const List<String> kKazumiHotTags = [
@@ -460,6 +463,8 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
   bool _loadingMore = false;
   bool _hasSearched = false;
   String? _error;
+  bool _errorNeedsLogin = false;
+  bool _errorNeedsDisableMirror = false;
 
   late final List<_DatePreset> _rangePresets = _buildRangePresets(
     DateTime.now(),
@@ -763,6 +768,8 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
       _loadingMore = false;
       _hasSearched = false;
       _error = null;
+      _errorNeedsLogin = false;
+      _errorNeedsDisableMirror = false;
     });
   }
 
@@ -900,6 +907,8 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
         _loading = true;
         _loadingMore = false;
         _error = null;
+        _errorNeedsLogin = false;
+        _errorNeedsDisableMirror = false;
         _hasSearched = true;
         _offset = 0;
       });
@@ -965,13 +974,18 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
 
     try {
       if (reset && widget.nsfwOnly && !(await _service.hasNsfwAuthAvailable())) {
+        final hasLogin = await _service.hasAuthToken();
         if (!mounted || gen != _searchGen) return;
         setState(() {
           _items.clear();
           _total = 0;
           _loading = false;
           _loadingMore = false;
-          _error = '搜索里番需要在「设置」中配置个人 Bangumi Token，且关闭反向代理';
+          _errorNeedsLogin = !hasLogin;
+          _errorNeedsDisableMirror = hasLogin;
+          _error = !hasLogin
+              ? '搜索里番需要登录 Bangumi 账号（支持一键登录或个人 Token）'
+              : '搜索里番需直连 Bangumi 官方接口，请先关闭反向代理';
         });
         return;
       }
@@ -1502,9 +1516,23 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.cloud_off_outlined, size: 44),
+              Icon(
+                _errorNeedsLogin
+                    ? Icons.lock_outline_rounded
+                    : _errorNeedsDisableMirror
+                    ? Icons.route_outlined
+                    : Icons.cloud_off_outlined,
+                size: 44,
+              ),
               const SizedBox(height: 12),
-              Text('搜索失败', style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                _errorNeedsLogin
+                    ? '需要登录 Bangumi 账号'
+                    : _errorNeedsDisableMirror
+                    ? '需先关闭反向代理'
+                    : '搜索失败',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               const SizedBox(height: 6),
               Text(
                 _error!,
@@ -1512,11 +1540,48 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 14),
-              FilledButton.tonalIcon(
-                onPressed: () => _runSearch(reset: true, saveHistory: false),
-                icon: const Icon(Icons.refresh),
-                label: const Text('重试'),
-              ),
+              if (_errorNeedsLogin)
+                FilledButton.icon(
+                  onPressed: () async {
+                    await Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            const SettingsPage(active: true, embedded: false),
+                      ),
+                    );
+                    if (mounted) {
+                      unawaited(_runSearch(reset: true, saveHistory: false));
+                    }
+                  },
+                  icon: const Icon(Icons.login_rounded, size: 18),
+                  label: const Text('去登录'),
+                )
+              else if (_errorNeedsDisableMirror)
+                FilledButton.tonalIcon(
+                  onPressed: () async {
+                    final container = ProviderScope.containerOf(
+                      context,
+                      listen: false,
+                    );
+                    await BangumiMirrorService.instance.disable();
+                    try {
+                      await container
+                          .read(bangumiMirrorProvider.notifier)
+                          .set(false);
+                    } catch (_) {}
+                    if (mounted) {
+                      unawaited(_runSearch(reset: true, saveHistory: false));
+                    }
+                  },
+                  icon: const Icon(Icons.route_outlined, size: 18),
+                  label: const Text('关闭反代并重试'),
+                )
+              else
+                FilledButton.tonalIcon(
+                  onPressed: () => _runSearch(reset: true, saveHistory: false),
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('重试'),
+                ),
             ],
           ),
         ),

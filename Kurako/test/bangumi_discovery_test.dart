@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kurako/src/pages/bangumi_search_page.dart';
 import 'package:kurako/src/services/bangumi_discovery_service.dart';
+import 'package:kurako/src/services/bangumi_mirror.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('DiscoveryAnimeItem', () {
@@ -448,6 +450,41 @@ void main() {
       expect(
         castSubj.coverUrl,
         'https://lain.bgm.tv/r/800/pic/cover/l/17/c7/554779_oPitO.jpg',
+      );
+    });
+  });
+
+  group('Multi-route auth & mirror cover normalization', () {
+    test('normalizes lain.agm.lat covers for both official and mirror modes', () {
+      const agmUrl =
+          'https://lain.agm.lat/r/800/pic/cover/l/17/c7/554779_oPitO.jpg';
+      expect(
+        normalizeBangumiCoverUrl(agmUrl, mirror: false),
+        'https://lain.bgm.tv/r/800/pic/cover/l/17/c7/554779_oPitO.jpg',
+      );
+      expect(
+        normalizeBangumiCoverUrl(agmUrl, mirror: true),
+        'https://lain.bgm.lat/r/800/pic/cover/l/17/c7/554779_oPitO.jpg',
+      );
+    });
+
+    test('recognizes OAuth access token for discovery auth and NSFW gate', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      expect(await BangumiDiscoveryService.instance.hasAuthToken(), isFalse);
+      expect(
+        await BangumiDiscoveryService.instance.hasNsfwAuthAvailable(),
+        isFalse,
+      );
+
+      SharedPreferences.setMockInitialValues({
+        'bangumi_auth_kind': 'oauth',
+        'bangumi_token': 'oauth_sample_token_123',
+      });
+      expect(await BangumiDiscoveryService.instance.hasAuthToken(), isTrue);
+      expect(
+        await BangumiDiscoveryService.instance.hasNsfwAuthAvailable(),
+        isTrue,
       );
     });
   });

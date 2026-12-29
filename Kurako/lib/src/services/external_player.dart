@@ -30,6 +30,9 @@ import 'ios_platform.dart';
 ///   http:// URL (no universal UNC equivalent, unconfirmed whether their common
 ///   players accept smb:// via ACTION_VIEW-equivalent — untested).
 Future<String> externalPlayerLocator(Episode ep) async {
+  if (ep.sourceType == 'cloud115') {
+    throw Exception('115 网盘直连仅支持内置播放器播放，暂不支持直接调起外置播放器');
+  }
   if (ep.sourceType == 'webdav') {
     final local = await rust.downloadedLocalPath(smbUri: ep.filePath);
     if (local != null) return local;

@@ -21,9 +21,12 @@ import '../services/mpvex_player_bridge.dart';
 import '../services/scan_coordinator.dart';
 import '../services/bangumi_discovery_service.dart';
 import '../services/bangumi_mirror.dart';
+import '../services/magnet_offline_settings.dart';
 import '../widgets/cover_header.dart';
 import '../widgets/match_correction_dialog.dart';
+import '../widgets/mikan_icon.dart';
 import '../widgets/subject_detail_tabs.dart';
+import '../widgets/subject_resource_workbench.dart';
 import '../widgets/window_caption.dart';
 import 'bangumi_search_page.dart';
 import 'blacklist_page.dart';
@@ -499,6 +502,81 @@ class _DetailPageState extends ConsumerState<DetailPage>
           );
         },
       ),
+      if (anime.bangumiId != null)
+        PopupMenuButton<String>(
+          tooltip: '资源与追更',
+          icon: const Icon(Icons.bolt_rounded),
+          onSelected: (value) async {
+            final bgmId = anime.bangumiId!.toInt();
+            final title = _titleOf(anime);
+            final orig = anime.name ?? title;
+            Future<void> onDone() async {
+              if (!mounted) return;
+              await ref
+                  .read(scanCoordinatorProvider.notifier)
+                  .start(
+                    incremental: true,
+                    preferredCloudPath: MagnetOfflineSettingsService
+                        .instance
+                        .config
+                        .activeTargetRootPath,
+                  );
+            }
+
+            if (value == 'magnet') {
+              await showMagnetSearchDialog(
+                context,
+                subjectId: bgmId,
+                animeTitle: title,
+                originalTitle: orig,
+                airDate: anime.airDate,
+                tags: anime.tags,
+                totalEps: anime.totalEps?.toInt(),
+                libraryEpisodeCount: anime.episodeCount,
+                onOrganizeCompleted: onDone,
+              );
+            } else if (value == 'chase') {
+              await showAniRssSubscribeDialog(
+                context,
+                subjectId: bgmId,
+                animeTitle: title,
+                originalTitle: orig,
+                airDate: anime.airDate,
+                airWeekday: anime.airWeekday,
+                totalEps: anime.totalEps?.toInt(),
+                coverUrl: anime.coverUrl,
+                libraryEpisodeCount: anime.episodeCount,
+                onOrganizeCompleted: onDone,
+              );
+            }
+          },
+          itemBuilder: (ctx) => [
+            const PopupMenuItem<String>(
+              value: 'magnet',
+              child: Row(
+                children: [
+                  Icon(Icons.bolt_rounded, size: 18),
+                  SizedBox(width: 10),
+                  Text('搜索磁力 / 补集'),
+                ],
+              ),
+            ),
+            PopupMenuItem<String>(
+              value: 'chase',
+              child: Row(
+                children: [
+                  MikanIcon(
+                    size: 18,
+                    color: Theme.of(ctx).colorScheme.primary,
+                    filled: true,
+                  ),
+                  const SizedBox(width: 10),
+                  const Text('自动追番 / 追更规则'),
+                ],
+              ),
+            ),
+          ],
+        ),
       if (anime.bangumiId != null)
         IconButton(
           tooltip: '打开 Bangumi 主页',

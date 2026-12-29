@@ -650,7 +650,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  '此操作将连同 CD2 / 115 网盘或本地中的整个文件夹一并删除（115 网盘文件可在回收站找回），并在完成后自动刷新番剧库。',
+                  '此操作将连同 115 网盘、WebDAV 或本地中的整个文件夹一并删除（115 网盘文件可在回收站找回），并在完成后自动刷新番剧库。',
                   style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
                     color: cs.onSurfaceVariant,
                   ),

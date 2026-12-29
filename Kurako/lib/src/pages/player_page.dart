@@ -24,6 +24,7 @@ import '../services/download_storage.dart';
 import '../services/ios_platform.dart';
 import '../services/media_source.dart';
 import '../services/media_session.dart';
+import '../services/native_115_stream_proxy.dart';
 import '../services/playback_metadata.dart';
 import '../services/decoder_policy.dart';
 import '../state/keyboard_preferences.dart';
@@ -1332,7 +1333,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _openGeneration.value = seq;
     final episode = _ep;
     final isRemote =
-        episode.sourceType == 'smb' || episode.sourceType == 'webdav';
+        episode.sourceType == 'smb' ||
+        episode.sourceType == 'webdav' ||
+        episode.sourceType == 'cloud115';
     if (!debounceRemote || !isRemote) {
       _enqueueOpen(seq, episode);
       return;
@@ -2886,7 +2889,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   Widget _infoPanel() {
     final proxySourceType =
         _handle != null &&
-            (_ep.sourceType == 'smb' || _ep.sourceType == 'webdav') &&
+            (_ep.sourceType == 'smb' ||
+                _ep.sourceType == 'webdav' ||
+                _ep.sourceType == 'cloud115') &&
             _handle!.uri.startsWith('http://127.0.0.1')
         ? _ep.sourceType
         : null;
@@ -3079,6 +3084,9 @@ class _PlaybackInfoSheetState extends State<_PlaybackInfoSheet> {
           final bytes = switch (widget.proxySourceType) {
             'smb' => await rust.smbProxyStats(),
             'webdav' => await rust.webdavProxyStats(),
+            'cloud115' => BigInt.from(
+              Native115StreamProxy.instance.totalBytesStreamed,
+            ),
             _ => BigInt.zero,
           };
           if (_lastBytes != null) {
@@ -3191,11 +3199,19 @@ class _PlaybackInfoSheetState extends State<_PlaybackInfoSheet> {
       ('音频码率', formatMediaBitrate(audioBitrate)),
       if (widget.proxySourceType case final sourceType?) ...[
         (
-          '${sourceType == 'webdav' ? 'WebDAV' : 'SMB'} 传输速度',
+          '${sourceType == 'webdav'
+              ? 'WebDAV'
+              : sourceType == 'cloud115'
+              ? '115 直连'
+              : 'SMB'} 传输速度',
           _fmtBytes(_speedBps),
         ),
         (
-          '${sourceType == 'webdav' ? 'WebDAV' : 'SMB'} 累计流量',
+          '${sourceType == 'webdav'
+              ? 'WebDAV'
+              : sourceType == 'cloud115'
+              ? '115 直连'
+              : 'SMB'} 累计流量',
           _fmtTotal(_totalBytes),
         ),
       ],

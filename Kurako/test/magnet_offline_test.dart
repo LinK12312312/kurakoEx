@@ -1,38 +1,18 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:kurako/src/pages/magnet_offline_settings_page.dart';
+import 'package:kurako/src/pages/about_page.dart';
 import 'package:kurako/src/rust/models.dart';
 import 'package:kurako/src/services/cloud_offline_client.dart';
 import 'package:kurako/src/services/magnet_offline_organizer.dart';
 import 'package:kurako/src/services/magnet_offline_settings.dart';
 import 'package:kurako/src/services/magnet_search_service.dart';
+import 'package:kurako/src/services/scan_coordinator.dart';
 import 'package:kurako/src/widgets/cover_header.dart';
 import 'package:kurako/src/widgets/subject_resource_workbench.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
-  group('WebDAV origin extraction', () {
-    test('normalizes http/https/webdav/webdavs URLs and strips path', () {
-      expect(
-        extractWebDavOrigin('webdav://192.168.31.2:19798/dav/动画区/追番库'),
-        'http://192.168.31.2:19798',
-      );
-      expect(
-        extractWebDavOrigin('webdavs://example.com:8443/dav'),
-        'https://example.com:8443',
-      );
-      expect(
-        extractWebDavOrigin('http://192.168.31.2:19798/dav/anime'),
-        'http://192.168.31.2:19798',
-      );
-      expect(extractWebDavOrigin('https://nas.local/dav'), 'https://nas.local');
-      expect(extractWebDavOrigin('smb://192.168.31.2/share'), isNull);
-      expect(extractWebDavOrigin(''), isNull);
-    });
-  });
-
   group('magnet hash & XML helpers', () {
     test('merges duplicate items across dual-language queries', () {
       const a = MagnetSearchItem(
@@ -333,7 +313,7 @@ void main() {
       );
 
       final movieCfg = const MagnetOfflineConfig(
-        cd2TargetRootPath: '/115open/动画区/追番库/TV版',
+        native115TargetRootPath: '/115open/动画区/追番库/TV版',
         separateOvaDir: true,
         ovaRootPath: '/115open/动画区/追番库/剧场版',
         folderNameTemplate: r'${title} (${year})/Season ${seasonFormat}',
@@ -527,7 +507,7 @@ void main() {
         ),
       ];
       const cfg = MagnetOfflineConfig(
-        cd2TargetRootPath: '/115open/动画区/追番库/TV版',
+        native115TargetRootPath: '/115open/动画区/追番库/TV版',
         separateOvaDir: true,
         ovaRootPath: '/115open/动画区/追番库/剧场版',
         folderNameTemplate: r'${title} (${year})',
@@ -635,7 +615,7 @@ void main() {
         ),
       ];
       const cfg = MagnetOfflineConfig(
-        cd2TargetRootPath: '/115open/动画区/追番库/TV版',
+        native115TargetRootPath: '/115open/动画区/追番库/TV版',
         folderNameTemplate: r'${title} (${year})',
       );
 
@@ -763,7 +743,7 @@ void main() {
         ),
       ];
       const cfg = MagnetOfflineConfig(
-        cd2TargetRootPath: '/115open/动画区/追番库/TV版',
+        native115TargetRootPath: '/115open/动画区/追番库/TV版',
         folderNameTemplate: r'${title} (${year})',
       );
 
@@ -785,28 +765,6 @@ void main() {
       expect(split[1].videoCount, 8);
       expect(split[1].highConfidence, isTrue);
       expect(split[1].folderLabel, contains('78~85'));
-    });
-  });
-
-  group('CloudDrive2 protobuf / gRPC-Web wire round-trip', () {
-    test('encodes and decodes ProtoWriter + grpcWebFrame', () {
-      final w = ProtoWriter()
-        ..writeString(1, '/115open/动画区/暂存区')
-        ..writeBool(2, true)
-        ..writeInt(3, 42);
-      final frame = grpcWebEncode(w.toBytes());
-      final decodedFrame = grpcWebDecode(
-        Uint8List.fromList([...frame, 0x80, 0, 0, 0, 13, ...utf8.encode('grpc-status:0')]),
-      );
-      expect(decodedFrame.messages, hasLength(1));
-      expect(decodedFrame.trailers, 'grpc-status:0');
-      final fields = decodeProtoFields(decodedFrame.messages.first);
-      expect(fields[0].fieldNo, 1);
-      expect(fields[0].stringValue, '/115open/动画区/暂存区');
-      expect(fields[1].fieldNo, 2);
-      expect(fields[1].boolValue, isTrue);
-      expect(fields[2].fieldNo, 3);
-      expect(fields[2].intValue, 42);
     });
   });
 
@@ -834,39 +792,6 @@ void main() {
       expect(isDuplicateOfflineTaskError('task already exists'), isTrue);
       expect(isDuplicateOfflineTaskError('connection timeout'), isFalse);
       expect(isDuplicateOfflineTaskError('HTTP 401 unauthorized'), isFalse);
-    });
-
-    test('parseOfflineFileListAllResult decodes tasks and quota', () {
-      final quota = ProtoWriter()
-        ..writeInt(1, 1480)
-        ..writeInt(2, 1500);
-      final task1 = ProtoWriter()
-        ..writeString(1, '[H-Enc] Re:Zero 4th')
-        ..writeInt(2, 1024)
-        ..writeInt(4, 3) // error
-        ..writeString(5, 'A94E518E1D0478DC7AF6F8A86A36BCA901816ECF');
-      final task2 = ProtoWriter()
-        ..writeString(1, '[VCB-Studio] Frieren')
-        ..writeInt(4, 2) // finished
-        ..writeString(5, 'f7f11b17b95b00313ededdeb0d2c2057c13309e9');
-
-      final resultMsg = ProtoWriter()
-        ..writeBytes(5, quota.toBytes())
-        ..writeBytes(6, task1.toBytes())
-        ..writeBytes(6, task2.toBytes());
-
-      final parsed = parseOfflineFileListAllResult(resultMsg.toBytes());
-      expect(parsed.quota, isNotNull);
-      expect(parsed.quota!.remaining, 1480);
-      expect(parsed.quota!.total, 1500);
-      expect(parsed.tasks, hasLength(2));
-      expect(parsed.tasks[0].status, CloudOfflineTaskStatus.error);
-      expect(
-        parsed.tasks[0].infoHash,
-        'a94e518e1d0478dc7af6f8a86a36bca901816ecf',
-      );
-      expect(parsed.tasks[1].status, CloudOfflineTaskStatus.finished);
-      expect(parsed.tasks[1].name, '[VCB-Studio] Frieren');
     });
 
     test('addOfflineDownloadWithDuplicateRetry clears stale record and retries on 10008', () async {
@@ -1171,7 +1096,7 @@ void main() {
       find.byKey(const ValueKey('detail-header-cover')),
     );
     final magnetRect = tester.getRect(find.text('搜索磁力'));
-    final aniRssRect = tester.getRect(find.text('Ani-RSS'));
+    final aniRssRect = tester.getRect(find.text('自动追番'));
     final heroRect = tester.getRect(find.byType(CoverHeaderHero));
 
     // Action row sits below the cover on portrait phone and fully fits inside
@@ -1180,6 +1105,121 @@ void main() {
     expect(magnetRect.bottom, lessThanOrEqualTo(heroRect.bottom));
     expect(aniRssRect.bottom, lessThanOrEqualTo(heroRect.bottom));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SubjectResourceHeroActions hides auto-chase button when showAniRssButton is false', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SubjectResourceHeroActions(
+            collectionButton: FilledButton.tonal(
+              onPressed: () {},
+              child: const Text('追番'),
+            ),
+            onOpenMagnetSearch: () {},
+            onOpenAniRss: () {},
+            showAniRssButton: false,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('搜索磁力'), findsOneWidget);
+    expect(find.text('自动追番'), findsNothing);
+    expect(find.text('已追更'), findsNothing);
+  });
+
+  test('MagnetOfflineConfig normalizes and persists mikanMirrorHost', () {
+    expect(MagnetOfflineConfig.normalizeMikanHost('  '), '');
+    expect(
+      MagnetOfflineConfig.normalizeMikanHost('mikan.example.com/'),
+      'https://mikan.example.com',
+    );
+    expect(
+      MagnetOfflineConfig.normalizeMikanHost('http://192.168.1.2:8080///'),
+      'http://192.168.1.2:8080',
+    );
+    const cfg = MagnetOfflineConfig(mikanMirrorHost: 'https://mikan.example.com');
+    final restored = MagnetOfflineConfig.fromPrefsJson(cfg.toPrefsJson());
+    expect(restored.mikanMirrorHost, 'https://mikan.example.com');
+  });
+
+  test('selectTargetedScanFolders picks only covering cloud115 folders', () {
+    const folders = [
+      LibraryFolder(
+        id: 1,
+        path: 'cloud115:///动画区/追番库',
+        sourceType: 'cloud115',
+        priority: 0,
+        addedAt: 0,
+      ),
+      LibraryFolder(
+        id: 2,
+        path: 'cloud115:///其他视频',
+        sourceType: 'cloud115',
+        priority: 1,
+        addedAt: 0,
+      ),
+      LibraryFolder(
+        id: 3,
+        path: 'http://192.168.1.2:19798/dav/动画区/追番库',
+        sourceType: 'webdav',
+        priority: 2,
+        addedAt: 0,
+      ),
+      LibraryFolder(
+        id: 4,
+        path: '/storage/emulated/0/Anime',
+        sourceType: 'local',
+        priority: 3,
+        addedAt: 0,
+      ),
+    ];
+
+    final hitSub = selectTargetedScanFolders(folders, '/动画区/追番库/愚者之夜 (2026)');
+    expect(hitSub.map((f) => f.id).toList(), [1]);
+
+    final hitExact = selectTargetedScanFolders(folders, '/动画区/追番库');
+    expect(hitExact.map((f) => f.id).toList(), [1]);
+
+    final hitMiss = selectTargetedScanFolders(folders, '/电影区/剧场版');
+    expect(hitMiss, isEmpty);
+  });
+
+  testWidgets('InLibraryStatusPill invokes onTap when clickable', (
+    tester,
+  ) async {
+    var tapped = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: InLibraryStatusPill(
+            episodeCount: 12,
+            onTap: () => tapped = true,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('已在库中 · 12 集'));
+    expect(tapped, isTrue);
+  });
+  testWidgets('AboutPanel honors upstream Kurako and shows KurakoEx repo', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: SingleChildScrollView(child: AboutPanel())),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('KurakoEx'), findsOneWidget);
+    expect(find.textContaining('Tesget512'), findsWidgets);
+    expect(find.text('KurakoEx 项目主页'), findsOneWidget);
+    expect(find.text('LinK12312312/kurakoEx'), findsOneWidget);
+    expect(find.text('原版 Kurako 项目'), findsOneWidget);
+    expect(find.text('Tesget512/Kurako'), findsOneWidget);
+    expect(find.textContaining('未写入编译时间'), findsNothing);
   });
 }
 

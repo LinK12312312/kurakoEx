@@ -144,7 +144,7 @@ class _PlayerSettingsPageState extends ConsumerState<PlayerSettingsPage>
             children: [
               SwitchListTile(
                 title: const Text('自动续播'),
-                subtitle: const Text('打开视频时从上次观看位置继续'),
+                subtitle: const Text('从上次观看位置继续'),
                 value: settings.autoResumePlayback,
                 onChanged: (value) async {
                   await ref
@@ -160,7 +160,7 @@ class _PlayerSettingsPageState extends ConsumerState<PlayerSettingsPage>
               ),
               SwitchListTile(
                 title: const Text('自动连播'),
-                subtitle: const Text('本集结束后播放下一集；关闭后返回番剧详情页'),
+                subtitle: const Text('本集结束后自动播放下一集'),
                 value: settings.autoPlayNext,
                 onChanged: (value) async {
                   await ref
@@ -175,13 +175,13 @@ class _PlayerSettingsPageState extends ConsumerState<PlayerSettingsPage>
                 },
               ),
               SwitchListTile(
-                title: Text(Platform.isAndroid ? '使用系统其他外部播放器' : '使用外置播放器'),
+                title: Text(Platform.isAndroid ? '使用外部播放器' : '使用外置播放器'),
                 subtitle: Text(
                   Platform.isAndroid
-                      ? '开启后调用系统中的外部播放器（如 MX Player / VLC）；关闭则使用内置 mpvex 播放器'
+                      ? '调用系统中的其他播放器（如 MX Player / VLC）'
                       : Platform.isIOS
-                      ? '通过系统“打开方式”交给 VLC、Infuse 等应用；远程视频需先下载'
-                      : '关闭则使用内置播放器（media_kit，支持硬解与字幕）',
+                      ? '交给 VLC、Infuse 等应用播放'
+                      : '关闭则使用内置播放器',
                 ),
                 value: settings.useExternalPlayer,
                 onChanged: (value) => ref

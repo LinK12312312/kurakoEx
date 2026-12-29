@@ -1,32 +1,39 @@
 import 'dart:async';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../services/ani_rss_service.dart';
+import '../services/auto_chase_service.dart';
 import '../services/bangumi_discovery_service.dart';
+import '../services/magnet_offline_organizer.dart';
+import '../services/magnet_offline_settings.dart';
+import '../services/native_115_client.dart';
+import '../services/scan_coordinator.dart';
 import '../ui/responsive_spacing.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/mikan_icon.dart';
+import '../widgets/subject_resource_workbench.dart';
 import 'bangumi_subject_detail_page.dart';
+import 'downloads_page.dart';
+import 'magnet_offline_settings_page.dart';
 
-/// Standalone Ani-RSS subscription management & connection config page,
-/// placed between 「首页」 and 「番剧库」 in the main navigation.
-class AniRssPage extends StatefulWidget {
+/// Standalone built-in auto-chase management page placed between 「首页」 and
+/// 「番剧库」 in the main navigation. Powered purely by Mikanani direct RSS +
+/// native 115 Direct (zero external deployment required).
+class AniRssPage extends ConsumerStatefulWidget {
   const AniRssPage({super.key, this.active = true});
 
   final bool active;
 
   @override
-  State<AniRssPage> createState() => _AniRssPageState();
+  ConsumerState<AniRssPage> createState() => _AniRssPageState();
 }
 
-class _AniRssPageState extends State<AniRssPage> {
-  final _service = AniRssService.instance;
-  List<AniRssSubscription> _subs = const [];
-  bool _loading = false;
-  bool _refreshingAll = false;
-  String? _error;
-  bool _bootstrapped = false;
+class _AniRssPageState extends ConsumerState<AniRssPage> {
+  final _autoChase = AutoChaseService.instance;
+  final _offlineSettings = MagnetOfflineSettingsService.instance;
+  final _organizer = MagnetOfflineOrganizer.instance;
+  final _rateLimiter = Native115RateLimiter.instance;
 
   // 0 = 追番中, 1 = 已暂停, 2 = 全部
   int _statusFilter = 0;
@@ -34,222 +41,167 @@ class _AniRssPageState extends State<AniRssPage> {
   @override
   void initState() {
     super.initState();
-    _service.addListener(_onServiceChanged);
+    _autoChase.addListener(_onStateChanged);
+    _offlineSettings.addListener(_onStateChanged);
+    _organizer.addListener(_onStateChanged);
+    _rateLimiter.addListener(_onStateChanged);
     unawaited(_bootstrap());
   }
 
   @override
   void didUpdateWidget(covariant AniRssPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!oldWidget.active && widget.active && _service.config.isConfigured) {
-      unawaited(_loadSubscriptions(silent: _subs.isNotEmpty));
+    if (!oldWidget.active && widget.active) {
+      unawaited(_offlineSettings.load());
+      unawaited(_autoChase.load());
     }
   }
 
   @override
   void dispose() {
-    _service.removeListener(_onServiceChanged);
+    _autoChase.removeListener(_onStateChanged);
+    _offlineSettings.removeListener(_onStateChanged);
+    _organizer.removeListener(_onStateChanged);
+    _rateLimiter.removeListener(_onStateChanged);
     super.dispose();
   }
 
-  void _onServiceChanged() {
+  void _onStateChanged() {
     if (!mounted) return;
-    final cached = _service.cachedSubscriptions;
-    if (cached != null) {
-      setState(() => _subs = cached);
-    } else {
-      setState(() {});
-    }
+    setState(() {});
   }
 
   Future<void> _bootstrap() async {
-    await _service.loadConfig();
-    final disk = await _service.loadDiskCache();
-    if (mounted && disk != null && disk.isNotEmpty) {
-      setState(() => _subs = disk);
-    }
-    _bootstrapped = true;
-    if (_service.config.isConfigured) {
-      await _loadSubscriptions(silent: _subs.isNotEmpty);
-    } else if (mounted) {
-      setState(() {});
-    }
+    await Future.wait([
+      _autoChase.load(),
+      _offlineSettings.load(),
+      _organizer.loadQueue(),
+    ]);
+    if (mounted) setState(() {});
   }
 
-  Future<void> _loadSubscriptions({bool silent = false}) async {
-    if (!_service.config.isConfigured) return;
-    if (!silent) {
-      setState(() {
-        _loading = true;
-        _error = null;
-      });
-    }
-    try {
-      final list = await _service.fetchSubscriptions();
-      if (!mounted) return;
-      setState(() {
-        _subs = list;
-        _loading = false;
-        _error = null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = e.toString().replaceFirst('HttpException: ', '');
-      });
-    }
+  Future<void> _triggerIncrementalScan() async {
+    if (!mounted) return;
+    await ref
+        .read(scanCoordinatorProvider.notifier)
+        .start(
+          incremental: true,
+          preferredCloudPath: _offlineSettings.config.activeTargetRootPath,
+        );
   }
 
-  Future<void> _refreshAll() async {
-    if (_refreshingAll || !_service.config.isConfigured) return;
-    setState(() => _refreshingAll = true);
-    try {
-      await _service.refreshAllSubscriptions();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已触发路由器 Ani-RSS 立即检查全部订阅')),
-      );
-      await _loadSubscriptions(silent: true);
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '刷新失败：${e.toString().replaceFirst('HttpException: ', '')}',
-          ),
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => _refreshingAll = false);
-    }
+  Future<void> _checkAllBuiltin() async {
+    if (_autoChase.checkingAll) return;
+    final report = await _autoChase.checkAllEnabled(
+      autoTrigger: false,
+      onOrganizeCompleted: _triggerIncrementalScan,
+    );
+    if (!mounted) return;
+    final msg = report.skippedCooldown
+        ? '115 正处于风控保护冷却期，已暂停提交'
+        : report.submittedCount > 0
+        ? '已检查 ${report.checkedCount} 部，推送新剧集 ${report.submittedCount} 集（入库完成 ${report.completedCount} 集）'
+        : report.errors.isNotEmpty
+        ? '检查完成：${report.errors.first}'
+        : '已检查 ${report.checkedCount} 部，暂无新剧集';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  Future<void> _toggleEnable(AniRssSubscription sub, bool value) async {
-    try {
-      await _service.setSubscriptionEnabled(sub.id, value);
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '切换状态失败：${e.toString().replaceFirst('HttpException: ', '')}',
-          ),
-        ),
-      );
-    }
+  Future<void> _checkOneBuiltin(AutoChaseSubscription sub) async {
+    final report = await _autoChase.checkSubscription(
+      sub.id,
+      onOrganizeCompleted: _triggerIncrementalScan,
+    );
+    if (!mounted) return;
+    final msg = report.skippedCooldown
+        ? '115 正处于风控保护冷却期，暂不提交'
+        : report.submittedCount > 0
+        ? '「${sub.title}」已推送 ${report.submittedCount} 集新剧集'
+        : report.errors.isNotEmpty
+        ? '「${sub.title}」${report.errors.first}'
+        : '「${sub.title}」已是最新，暂无新剧集';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  Future<void> _refreshOne(AniRssSubscription sub) async {
-    try {
-      await _service.refreshSubscription(sub.id);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已刷新「${sub.title}」RSS')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '刷新失败：${e.toString().replaceFirst('HttpException: ', '')}',
-          ),
-        ),
-      );
-    }
-  }
-
-  Future<void> _confirmDelete(AniRssSubscription sub) async {
-    var deleteFiles = false;
+  Future<void> _confirmDeleteBuiltin(AutoChaseSubscription sub) async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(22),
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        title: const Text('移除追更订阅'),
+        content: Text('确定不再自动追更「${sub.title}」吗？已入库的云端文件不会被删除。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
           ),
-          title: const Text('删除订阅'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('确定要从路由器 Ani-RSS 删除「${sub.title}」吗？'),
-              const SizedBox(height: 12),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: const Text('同时删除本地/下载器中的已下载文件'),
-                value: deleteFiles,
-                onChanged: (v) => setDialogState(() => deleteFiles = v ?? false),
-              ),
-            ],
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认移除'),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(ctx).colorScheme.error,
-                foregroundColor: Theme.of(ctx).colorScheme.onError,
-              ),
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('确认删除'),
-            ),
-          ],
-        ),
+        ],
       ),
     );
     if (confirmed != true || !mounted) return;
-    try {
-      await _service.deleteSubscription(sub.id, deleteFiles: deleteFiles);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已删除「${sub.title}」')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '删除失败：${e.toString().replaceFirst('HttpException: ', '')}',
-          ),
-        ),
-      );
-    }
+    await _autoChase.deleteSubscription(sub.id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已移除「${sub.title}」追更订阅')),
+    );
   }
 
-  Future<void> _openConfigDialog() async {
-    final saved = await showAniRssConfigDialog(context);
-    if (saved == true && mounted) {
-      await _loadSubscriptions(silent: false);
-    }
+  void _openEditBuiltin(AutoChaseSubscription sub) {
+    showAniRssSubscribeDialog(
+      context,
+      subjectId: sub.subjectId,
+      animeTitle: sub.title,
+      originalTitle: sub.originalTitle,
+      airDate: sub.airDate.isEmpty ? null : sub.airDate,
+      airWeekday: sub.airWeekday,
+      totalEps: sub.totalEps > 0 ? sub.totalEps : null,
+      coverUrl: sub.coverUrl,
+      existingBuiltinSub: sub,
+      onOrganizeCompleted: _triggerIncrementalScan,
+    );
   }
 
-  void _openDetail(AniRssSubscription sub) {
-    final bgmId = sub.bgmSubjectId;
-    if (bgmId == null) return;
-    final cover = _service.resolveCover(sub);
+  void _openBuiltinDetail(AutoChaseSubscription sub) {
+    if (sub.subjectId <= 0) return;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => BangumiSubjectDetailPage(
           item: DiscoveryAnimeItem(
-            id: bgmId,
-            name: sub.title,
+            id: sub.subjectId,
+            name: sub.originalTitle.isNotEmpty ? sub.originalTitle : sub.title,
             nameCn: sub.title,
-            airDate: '',
-            airWeekday: sub.week >= 1 && sub.week <= 7 ? sub.week : null,
-            eps: sub.totalEpisodeNumber,
-            rating: sub.score > 0 ? sub.score : null,
+            airDate: sub.airDate,
+            airWeekday: sub.airWeekday,
+            eps: sub.totalEps,
+            rating: null,
             ratingTotal: 0,
             doingCount: 0,
-            coverUrl: cover.isBangumiCover ? cover.url : '',
+            coverUrl: sub.coverUrl,
           ),
-          coverHeroTag: 'anirss-cover-${sub.id}',
+          coverHeroTag: 'autochase-cover-${sub.id}',
         ),
       ),
     );
+  }
+
+  Future<void> _openOfflineSettings() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const MagnetOfflineSettingsPage(embedded: false),
+      ),
+    );
+    if (mounted) {
+      await _offlineSettings.load(force: true);
+      setState(() {});
+    }
   }
 
   @override
@@ -257,19 +209,26 @@ class _AniRssPageState extends State<AniRssPage> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final inset = adaptiveContentInset(context);
-    final cfg = _service.config;
-    final enabledCount = _subs.where((s) => s.enable).length;
-    final pausedCount = _subs.length - enabledCount;
-    final visible = _subs.where((s) {
-      if (_statusFilter == 0) return s.enable;
-      if (_statusFilter == 1) return !s.enable;
+    final offlineCfg = _offlineSettings.config;
+    final channelReady = offlineCfg.isActiveChannelConfigured;
+    final coolingDown = _rateLimiter.isCoolingDown;
+    final cooldownMins = (_rateLimiter.remainingCooldown.inSeconds / 60)
+        .ceil()
+        .clamp(1, 60);
+
+    final allSubs = _autoChase.subscriptions;
+    final enabledCount = allSubs.where((s) => s.enabled).length;
+    final pausedCount = allSubs.length - enabledCount;
+    final visible = allSubs.where((s) {
+      if (_statusFilter == 0) return s.enabled;
+      if (_statusFilter == 1) return !s.enabled;
       return true;
     }).toList();
 
     return Scaffold(
       body: SafeArea(
         child: RefreshIndicator(
-          onRefresh: () => _loadSubscriptions(silent: false),
+          onRefresh: _checkAllBuiltin,
           child: CustomScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             slivers: [
@@ -282,95 +241,143 @@ class _AniRssPageState extends State<AniRssPage> {
                       MikanIcon(size: 26, color: cs.primary, filled: true),
                       const SizedBox(width: 10),
                       Text(
-                        'Ani-RSS',
+                        '追更',
                         style: theme.textTheme.headlineSmall?.copyWith(
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                       const Spacer(),
-                      if (cfg.isConfigured)
-                        FilledButton.tonalIcon(
-                          onPressed: _refreshingAll ? null : _refreshAll,
-                          icon: _refreshingAll
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.refresh_rounded, size: 18),
-                          label: const Text('全部刷新'),
+                      IconButton(
+                        tooltip: '离线整理队列',
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const DownloadsPage(initialTab: 0),
+                          ),
                         ),
+                        icon: Badge.count(
+                          isLabelVisible: _organizer.pendingCount > 0,
+                          count: _organizer.pendingCount,
+                          child: const Icon(Icons.downloading_rounded),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      FilledButton.tonalIcon(
+                        onPressed: _autoChase.checkingAll
+                            ? null
+                            : _checkAllBuiltin,
+                        icon: _autoChase.checkingAll
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.refresh_rounded, size: 18),
+                        label: const Text('立即检查全部'),
+                      ),
                     ],
                   ),
                 ),
               ),
 
-              // Connection status banner with right-side config button
+              // Active 115 channel & auto-check status card
               SliverToBoxAdapter(
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(inset, 2, inset, 14),
+                  padding: EdgeInsets.fromLTRB(inset, 2, inset, 12),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 16,
                       vertical: 14,
                     ),
                     decoration: BoxDecoration(
-                      color: cfg.isConfigured && _error == null
-                          ? cs.primaryContainer.withValues(alpha: 0.45)
+                      color: channelReady
+                          ? cs.primaryContainer.withValues(alpha: 0.42)
                           : cs.surfaceContainerHigh,
                       borderRadius: BorderRadius.circular(18),
                     ),
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(
-                          cfg.isConfigured
-                              ? (_error == null
-                                    ? Icons.router_rounded
-                                    : Icons.cloud_off_rounded)
-                              : Icons.settings_ethernet_rounded,
-                          color: _error != null ? cs.error : cs.primary,
-                          size: 26,
-                        ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                !cfg.isConfigured
-                                    ? '尚未连接路由器 Ani-RSS'
-                                    : (_error != null
-                                          ? 'Ani-RSS 连接异常'
-                                          : '路由器 Ani-RSS 已连接'),
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                ),
+                        Row(
+                          children: [
+                            Icon(
+                              channelReady
+                                  ? Icons.cloud_done_rounded
+                                  : Icons.cloud_off_rounded,
+                              color: channelReady ? cs.primary : cs.error,
+                              size: 26,
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    channelReady
+                                        ? '入库通道：${offlineCfg.channelLabel}'
+                                        : '尚未登录 115 网盘',
+                                    style: theme.textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    channelReady
+                                        ? '追番中 $enabledCount 部 · 共 ${allSubs.length} 部 · 规则与离线入库设置完全同步'
+                                        : '扫码登录 115 后，新番更新将自动离线并整理入库',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: channelReady
+                                          ? cs.onSurfaceVariant
+                                          : cs.error,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(height: 2),
-                              Text(
-                                !cfg.isConfigured
-                                    ? '点击右侧按钮填入局域网地址与账号密码即可管理自动追番'
-                                    : (_error != null
-                                          ? _error!
-                                          : '追番中 $enabledCount 部 · 共 ${_subs.length} 部订阅 · ${cfg.normalizedBaseUrl}'),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: _error != null
-                                      ? cs.error
-                                      : cs.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
+                            ),
+                            const SizedBox(width: 10),
+                            FilledButton.tonalIcon(
+                              onPressed: _openOfflineSettings,
+                              icon: const Icon(Icons.tune_rounded, size: 18),
+                              label: Text(channelReady ? '离线设置' : '去登录'),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 10),
-                        FilledButton.tonalIcon(
-                          onPressed: _openConfigDialog,
-                          icon: const Icon(Icons.tune_rounded, size: 18),
-                          label: Text(cfg.isConfigured ? '连接设置' : '立即配置'),
+                        const SizedBox(height: 10),
+                        Divider(
+                          height: 1,
+                          color: cs.outlineVariant.withValues(alpha: 0.35),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '启动时自动检查',
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  Text(
+                                    '仅扫描蜜柑公开 RSS，有新集才按离线设置自动入库',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Switch(
+                              value: _autoChase.autoCheckOnLaunch,
+                              onChanged: (v) =>
+                                  unawaited(_autoChase.setAutoCheckOnLaunch(v)),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -378,156 +385,186 @@ class _AniRssPageState extends State<AniRssPage> {
                 ),
               ),
 
-              if (cfg.isConfigured) ...[
-                // Status filter chips
+              if (coolingDown)
                 SliverToBoxAdapter(
                   child: Padding(
-                    padding: EdgeInsets.fromLTRB(inset, 0, inset, 14),
-                    child: Row(
-                      children: [
-                        for (final (idx, label) in [
-                          (0, '追番中 ($enabledCount)'),
-                          (1, '已暂停 ($pausedCount)'),
-                          (2, '全部 (${_subs.length})'),
-                        ]) ...[
-                          if (idx > 0) const SizedBox(width: 8),
-                          ChoiceChip(
-                            label: Text(label),
-                            selected: _statusFilter == idx,
-                            showCheckmark: false,
-                            onSelected: (_) =>
-                                setState(() => _statusFilter = idx),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
+                    padding: EdgeInsets.fromLTRB(inset, 0, inset, 12),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.errorContainer.withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.shield_outlined,
+                            size: 18,
+                            color: cs.error,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '115 已触发风控保护冷却（${_rateLimiter.cooldownReason ?? '频率限制'}），'
+                              '剩余约 $cooldownMins 分钟；冷却期间暂停自动离线提交',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: cs.onErrorContainer,
+                              ),
                             ),
                           ),
                         ],
-                      ],
+                      ),
                     ),
                   ),
                 ),
 
-                // Content area
-                if (_loading && _subs.isEmpty)
-                  const SliverToBoxAdapter(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(vertical: 64),
-                      child: Center(child: CircularProgressIndicator()),
-                    ),
-                  )
-                else if (visible.isEmpty)
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 64),
-                      child: Center(
-                        child: Column(
-                          children: [
-                            MikanIcon(
-                              size: 44,
-                              color: cs.onSurfaceVariant.withValues(alpha: 0.45),
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              _subs.isEmpty
-                                  ? '暂无订阅任务，可在首页番剧详情页一键推送至 Ani-RSS'
-                                  : '当前筛选下暂无订阅',
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                color: cs.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+              // Filter chips
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(inset, 0, inset, 14),
+                  child: Row(
+                    children: [
+                      for (final (idx, label) in [
+                        (0, '追番中 ($enabledCount)'),
+                        (1, '已暂停 ($pausedCount)'),
+                        (2, '全部 (${allSubs.length})'),
+                      ]) ...[
+                        if (idx > 0) const SizedBox(width: 8),
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: _statusFilter == idx,
+                          showCheckmark: false,
+                          onSelected: (_) =>
+                              setState(() => _statusFilter = idx),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
                         ),
-                      ),
-                    ),
-                  )
-                else
-                  SliverPadding(
-                    padding: EdgeInsets.fromLTRB(inset, 0, inset, 32),
-                    sliver: SliverToBoxAdapter(
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final cols = constraints.maxWidth >= 760 ? 2 : 1;
-                          const spacing = 14.0;
-                          final rowCount = (visible.length + cols - 1) ~/ cols;
-                          return Column(
-                            children: [
-                              for (var r = 0; r < rowCount; r++) ...[
-                                if (r > 0) const SizedBox(height: 14),
-                                Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    for (var c = 0; c < cols; c++) ...[
-                                      if (c > 0) const SizedBox(width: spacing),
-                                      Expanded(
-                                        child: r * cols + c < visible.length
-                                            ? _AniRssPosterCard(
-                                                sub: visible[r * cols + c],
-                                                coverInfo: _service
-                                                    .resolveCover(
-                                                      visible[r * cols + c],
-                                                    ),
-                                                onTapPoster: () => _openDetail(
-                                                  visible[r * cols + c],
-                                                ),
-                                                onToggleEnable: (v) =>
-                                                    _toggleEnable(
-                                                      visible[r * cols + c],
-                                                      v,
-                                                    ),
-                                                onRefresh: () => _refreshOne(
-                                                  visible[r * cols + c],
-                                                ),
-                                                onDelete: () => _confirmDelete(
-                                                  visible[r * cols + c],
-                                                ),
-                                              )
-                                            : const SizedBox.shrink(),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ],
-                            ],
-                          );
-                        },
-                      ),
-                    ),
+                      ],
+                    ],
                   ),
-              ] else if (_bootstrapped)
+                ),
+              ),
+
+              if (visible.isEmpty)
                 SliverToBoxAdapter(
                   child: Padding(
-                    padding: EdgeInsets.fromLTRB(inset, 40, inset, 32),
+                    padding: EdgeInsets.fromLTRB(inset, 44, inset, 32),
                     child: Center(
                       child: Column(
                         children: [
                           MikanIcon(
-                            size: 56,
-                            color: cs.primary.withValues(alpha: 0.75),
+                            size: 52,
+                            color: cs.primary.withValues(alpha: 0.65),
                             filled: true,
                           ),
                           const SizedBox(height: 14),
                           Text(
-                            '连接路由器上的 Ani-RSS',
+                            allSubs.isEmpty
+                                ? '免部署自动追更已就绪'
+                                : '当前筛选下暂无追更订阅',
                             style: theme.textTheme.titleMedium?.copyWith(
                               fontWeight: FontWeight.w600,
                             ),
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            '配置后可直接在此管理追番订阅，并在首页详情页一键推送连载新番',
+                            allSubs.isEmpty
+                                ? '在「首页」或「搜索」点击任意连载番剧海报，点击「自动追番」即可添加。'
+                                : '切换上方筛选条件即可查看其他订阅。',
                             textAlign: TextAlign.center,
                             style: theme.textTheme.bodySmall?.copyWith(
                               color: cs.onSurfaceVariant,
+                              height: 1.5,
                             ),
-                          ),
-                          const SizedBox(height: 18),
-                          FilledButton.icon(
-                            onPressed: _openConfigDialog,
-                            icon: const Icon(Icons.link_rounded),
-                            label: const Text('填写地址与账号密码'),
                           ),
                         ],
                       ),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(inset, 0, inset, 32),
+                  sliver: SliverToBoxAdapter(
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final cols = constraints.maxWidth >= 760 ? 2 : 1;
+                        const spacing = 14.0;
+                        final rowCount = (visible.length + cols - 1) ~/ cols;
+                        return Column(
+                          children: [
+                            for (var r = 0; r < rowCount; r++) ...[
+                              if (r > 0) const SizedBox(height: 14),
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  for (var c = 0; c < cols; c++) ...[
+                                    if (c > 0) const SizedBox(width: spacing),
+                                    Expanded(
+                                      child: r * cols + c < visible.length
+                                          ? () {
+                                              final sub = visible[r * cols + c];
+                                              final targetPreview =
+                                                  MagnetOfflineOrganizer
+                                                      .instance
+                                                      .computeTargetFolder(
+                                                        config: offlineCfg,
+                                                        animeTitle: sub.title,
+                                                        originalTitle:
+                                                            sub.originalTitle,
+                                                        airDate:
+                                                            sub.airDate.isEmpty
+                                                            ? null
+                                                            : sub.airDate,
+                                                        mediaKind:
+                                                            OfflineMediaKind.tv,
+                                                        totalEps:
+                                                            sub.totalEps > 0
+                                                            ? sub.totalEps
+                                                            : null,
+                                                        season: sub.season,
+                                                        subgroup: sub.subgroup,
+                                                        resolution: sub
+                                                            .preferredResolution,
+                                                      );
+                                              return _AutoChasePosterCard(
+                                                sub: sub,
+                                                targetPreview: targetPreview,
+                                                checking: _autoChase.isChecking(
+                                                  sub.id,
+                                                ),
+                                                onTapPoster: () =>
+                                                    _openBuiltinDetail(sub),
+                                                onToggleEnable: (v) =>
+                                                    unawaited(
+                                                      _autoChase.setEnabled(
+                                                        sub.id,
+                                                        v,
+                                                      ),
+                                                    ),
+                                                onCheck: () => unawaited(
+                                                  _checkOneBuiltin(sub),
+                                                ),
+                                                onEdit: () =>
+                                                    _openEditBuiltin(sub),
+                                                onDelete: () => unawaited(
+                                                  _confirmDeleteBuiltin(sub),
+                                                ),
+                                              );
+                                            }()
+                                          : const SizedBox.shrink(),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ],
+                          ],
+                        );
+                      },
                     ),
                   ),
                 ),
@@ -539,25 +576,26 @@ class _AniRssPageState extends State<AniRssPage> {
   }
 }
 
-/// Poster-style subscription card matching Home / Library visual design,
-/// keeping all subscription info (group, episode progress, update time, path,
-/// enable switch, refresh & delete) plus weekday update badge.
-class _AniRssPosterCard extends StatelessWidget {
-  const _AniRssPosterCard({
+/// Poster-style built-in auto-chase card matching Home / Library visual design.
+class _AutoChasePosterCard extends StatelessWidget {
+  const _AutoChasePosterCard({
     required this.sub,
-    required this.coverInfo,
+    required this.targetPreview,
+    required this.checking,
     required this.onTapPoster,
     required this.onToggleEnable,
-    required this.onRefresh,
+    required this.onCheck,
+    required this.onEdit,
     required this.onDelete,
   });
 
-  final AniRssSubscription sub;
-  final ({String url, Map<String, String> headers, bool isBangumiCover})
-  coverInfo;
+  final AutoChaseSubscription sub;
+  final String targetPreview;
+  final bool checking;
   final VoidCallback onTapPoster;
   final ValueChanged<bool> onToggleEnable;
-  final VoidCallback onRefresh;
+  final VoidCallback onCheck;
+  final VoidCallback onEdit;
   final VoidCallback onDelete;
 
   @override
@@ -565,46 +603,15 @@ class _AniRssPosterCard extends StatelessWidget {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final weekday = sub.weekdayDisplay;
-
-    Widget posterChild;
-    if (coverInfo.url.isEmpty) {
-      posterChild = ColoredBox(
-        color: cs.surfaceContainerHighest,
-        child: Center(
-          child: MikanIcon(size: 28, color: cs.onSurfaceVariant),
-        ),
-      );
-    } else if (coverInfo.isBangumiCover) {
-      posterChild = CoverImage(
-        url: coverInfo.url,
-        fit: BoxFit.cover,
-        cacheWidth: 280,
-        fadeIn: true,
-      );
-    } else {
-      posterChild = Image.network(
-        coverInfo.url,
-        headers: coverInfo.headers.isEmpty ? null : coverInfo.headers,
-        fit: BoxFit.cover,
-        cacheWidth: 280,
-        filterQuality: FilterQuality.medium,
-        errorBuilder: (_, _, _) => ColoredBox(
-          color: cs.surfaceContainerHighest,
-          child: Center(
-            child: MikanIcon(size: 28, color: cs.onSurfaceVariant),
-          ),
-        ),
-      );
-    }
-
+    final groupLabel = sub.subgroup.trim().isEmpty ? '不限字幕组' : sub.subgroup;
     final metaParts = <String>[
-      if (sub.subgroup.isNotEmpty) sub.subgroup,
-      sub.episodeProgressLabel,
+      groupLabel,
+      '第 ${sub.season} 季',
+      sub.progressLabel,
     ];
-    final subLines = <String>[
-      if (sub.lastDownloadLabel.isNotEmpty) '最近更新：${sub.lastDownloadLabel}',
-      if (sub.downloadPath.isNotEmpty) sub.downloadPath,
-    ];
+    final statusLine = sub.lastStatus.trim().isNotEmpty
+        ? sub.lastStatus.trim()
+        : targetPreview;
 
     return Material(
       color: cs.surfaceContainerLow,
@@ -615,11 +622,10 @@ class _AniRssPosterCard extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 3:4 Anime Poster with weekday badge overlay
             GestureDetector(
-              onTap: sub.bgmSubjectId != null ? onTapPoster : null,
+              onTap: sub.subjectId > 0 ? onTapPoster : null,
               child: Hero(
-                tag: 'anirss-cover-${sub.id}',
+                tag: 'autochase-cover-${sub.id}',
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(12),
                   child: SizedBox(
@@ -628,7 +634,22 @@ class _AniRssPosterCard extends StatelessWidget {
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        posterChild,
+                        sub.coverUrl.isNotEmpty
+                            ? CoverImage(
+                                url: sub.coverUrl,
+                                fit: BoxFit.cover,
+                                cacheWidth: 280,
+                                fadeIn: true,
+                              )
+                            : ColoredBox(
+                                color: cs.surfaceContainerHighest,
+                                child: Center(
+                                  child: MikanIcon(
+                                    size: 28,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
                         if (weekday.isNotEmpty)
                           Positioned(
                             top: 6,
@@ -652,7 +673,7 @@ class _AniRssPosterCard extends StatelessWidget {
                               ),
                             ),
                           ),
-                        if (!sub.enable)
+                        if (!sub.enabled)
                           Positioned.fill(
                             child: ColoredBox(
                               color: Colors.black.withValues(alpha: 0.35),
@@ -672,8 +693,6 @@ class _AniRssPosterCard extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 14),
-
-            // Right details column (keeps all 图2 info + weekday pill)
             Expanded(
               child: SizedBox(
                 height: 122,
@@ -685,9 +704,9 @@ class _AniRssPosterCard extends StatelessWidget {
                       children: [
                         Expanded(
                           child: GestureDetector(
-                            onTap: sub.bgmSubjectId != null ? onTapPoster : null,
+                            onTap: sub.subjectId > 0 ? onTapPoster : null,
                             child: Text(
-                              sub.title.isNotEmpty ? sub.title : '未命名订阅',
+                              sub.title.isNotEmpty ? sub.title : '未命名追更',
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.titleSmall?.copyWith(
@@ -701,7 +720,7 @@ class _AniRssPosterCard extends StatelessWidget {
                         SizedBox(
                           height: 30,
                           child: Switch(
-                            value: sub.enable,
+                            value: sub.enabled,
                             onChanged: onToggleEnable,
                           ),
                         ),
@@ -746,10 +765,10 @@ class _AniRssPosterCard extends StatelessWidget {
                         ],
                       ],
                     ),
-                    if (subLines.isNotEmpty) ...[
+                    if (statusLine.isNotEmpty) ...[
                       const SizedBox(height: 3),
                       Text(
-                        subLines.join('\n'),
+                        statusLine,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.labelSmall?.copyWith(
@@ -765,19 +784,39 @@ class _AniRssPosterCard extends StatelessWidget {
                         TextButton.icon(
                           style: TextButton.styleFrom(
                             visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
                             minimumSize: Size.zero,
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           ),
-                          onPressed: onRefresh,
-                          icon: const Icon(Icons.sync_rounded, size: 15),
-                          label: const Text('刷新'),
+                          onPressed: checking ? null : onCheck,
+                          icon: checking
+                              ? const SizedBox(
+                                  width: 13,
+                                  height: 13,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.sync_rounded, size: 15),
+                          label: const Text('检查'),
                         ),
-                        const SizedBox(width: 4),
+                        const SizedBox(width: 2),
                         TextButton.icon(
                           style: TextButton.styleFrom(
                             visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: onEdit,
+                          icon: const Icon(Icons.tune_rounded, size: 15),
+                          label: const Text('规则'),
+                        ),
+                        const SizedBox(width: 2),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
                             minimumSize: Size.zero,
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           ),
@@ -801,216 +840,6 @@ class _AniRssPosterCard extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-/// Reusable connection setup dialog for router Ani-RSS (address + account + password + test).
-Future<bool?> showAniRssConfigDialog(BuildContext context) {
-  return showDialog<bool>(
-    context: context,
-    builder: (ctx) => const _AniRssConfigDialog(),
-  );
-}
-
-class _AniRssConfigDialog extends StatefulWidget {
-  const _AniRssConfigDialog();
-
-  @override
-  State<_AniRssConfigDialog> createState() => _AniRssConfigDialogState();
-}
-
-class _AniRssConfigDialogState extends State<_AniRssConfigDialog> {
-  final _service = AniRssService.instance;
-  late final TextEditingController _urlCtrl;
-  late final TextEditingController _userCtrl;
-  late final TextEditingController _passCtrl;
-  bool _obscure = true;
-  bool _testing = false;
-  bool _saving = false;
-  String? _testMessage;
-  bool _testOk = false;
-
-  @override
-  void initState() {
-    super.initState();
-    final cfg = _service.config;
-    _urlCtrl = TextEditingController(text: cfg.baseUrl);
-    _userCtrl = TextEditingController(text: cfg.username);
-    _passCtrl = TextEditingController(text: cfg.password);
-  }
-
-  @override
-  void dispose() {
-    _urlCtrl.dispose();
-    _userCtrl.dispose();
-    _passCtrl.dispose();
-    super.dispose();
-  }
-
-  AniRssConfig _currentDraft() => AniRssConfig(
-    baseUrl: _urlCtrl.text.trim(),
-    username: _userCtrl.text.trim(),
-    password: _passCtrl.text,
-  );
-
-  Future<void> _test() async {
-    final draft = _currentDraft();
-    if (!draft.isConfigured) {
-      setState(() {
-        _testOk = false;
-        _testMessage = '请先输入 Ani-RSS 地址';
-      });
-      return;
-    }
-    setState(() {
-      _testing = true;
-      _testMessage = null;
-    });
-    try {
-      final res = await _service.testConnection(draft);
-      if (!mounted) return;
-      setState(() {
-        _testing = false;
-        _testOk = true;
-        _testMessage = res.message;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _testing = false;
-        _testOk = false;
-        _testMessage = e.toString().replaceFirst('HttpException: ', '');
-      });
-    }
-  }
-
-  Future<void> _save() async {
-    final draft = _currentDraft();
-    if (!draft.isConfigured) {
-      setState(() {
-        _testOk = false;
-        _testMessage = '请先输入 Ani-RSS 地址';
-      });
-      return;
-    }
-    setState(() => _saving = true);
-    try {
-      await _service.saveConfig(draft);
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    return AlertDialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-      title: Row(
-        children: [
-          MikanIcon(size: 22, color: cs.primary, filled: true),
-          const SizedBox(width: 8),
-          const Text('路由器 Ani-RSS 连接配置'),
-        ],
-      ),
-      content: SizedBox(
-        width: 440,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: _urlCtrl,
-                keyboardType: TextInputType.url,
-                decoration: const InputDecoration(
-                  labelText: 'Ani-RSS 地址',
-                  hintText: 'http://192.168.31.1:7789',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _userCtrl,
-                decoration: const InputDecoration(
-                  labelText: '用户名（若局域网已加白名单可留空）',
-                  hintText: 'admin',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _passCtrl,
-                obscureText: _obscure,
-                decoration: InputDecoration(
-                  labelText: '密码',
-                  border: const OutlineInputBorder(),
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                      _obscure
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
-                    ),
-                    onPressed: () => setState(() => _obscure = !_obscure),
-                  ),
-                ),
-              ),
-              if (_testMessage != null) ...[
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Icon(
-                      _testOk
-                          ? Icons.check_circle_rounded
-                          : Icons.error_outline_rounded,
-                      size: 16,
-                      color: _testOk ? cs.primary : cs.error,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        _testMessage!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: _testOk ? cs.primary : cs.error,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        if (_service.config.isConfigured)
-          TextButton(
-            onPressed: () async {
-              await _service.clearConfig();
-              if (context.mounted) Navigator.of(context).pop(true);
-            },
-            child: Text('清除配置', style: TextStyle(color: cs.error)),
-          ),
-        OutlinedButton.icon(
-          onPressed: _testing ? null : _test,
-          icon: _testing
-              ? const SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.wifi_tethering_rounded, size: 16),
-          label: const Text('测试连接'),
-        ),
-        FilledButton(
-          onPressed: _saving ? null : _save,
-          child: const Text('保存并连接'),
-        ),
-      ],
     );
   }
 }

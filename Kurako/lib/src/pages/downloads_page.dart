@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -7,28 +8,94 @@ import '../rust/api.dart' as rust;
 import '../rust/models.dart';
 import '../services/download_storage.dart';
 import '../services/external_player.dart';
+import '../services/magnet_offline_organizer.dart';
+import '../services/magnet_offline_settings.dart';
 import '../services/mpvex_player_bridge.dart';
+import '../services/scan_coordinator.dart';
 import '../state/providers.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/window_caption.dart';
+import 'magnet_offline_settings_page.dart';
 import 'player_page.dart';
 import '../ui/shapes.dart';
 import '../ui/page_components.dart';
 
-/// Management page for network downloads. Downloads are grouped by anime (like
-/// the library → detail view): each anime shows its cover, and its episodes list
-/// as expandable rows. In-flight downloads show a live progress bar (from the
-/// background [downloadManagerProvider]); completed ones show size + delete.
+/// Management page for both 115 cloud offline organize queue and local cached
+/// downloads.
 class DownloadsPage extends ConsumerStatefulWidget {
-  const DownloadsPage({super.key});
+  const DownloadsPage({super.key, this.initialTab = 0});
+
+  /// 0 = 云端离线队列, 1 = 本地缓存
+  final int initialTab;
 
   @override
   ConsumerState<DownloadsPage> createState() => _DownloadsPageState();
 }
 
 class _DownloadsPageState extends ConsumerState<DownloadsPage> {
+  final _organizer = MagnetOfflineOrganizer.instance;
+  final _offlineSettings = MagnetOfflineSettingsService.instance;
   late Future<List<DownloadDetail>> _future = rust.listDownloadsDetailed();
   final Set<String> _deletingIds = {};
+  final Set<String> _resumingIds = {};
+  bool _clearingCloudRecords = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_organizer.loadQueue());
+    unawaited(_offlineSettings.load());
+  }
+
+  Future<void> _resumeOfflineTask(OfflineQueueTask task) async {
+    if (_resumingIds.contains(task.id)) return;
+    setState(() => _resumingIds.add(task.id));
+    try {
+      final cfg = await _offlineSettings.load();
+      await _organizer.resumeTask(
+        task.id,
+        config: cfg,
+        onOrganizeCompleted: () async {
+          if (!mounted) return;
+          await ref
+              .read(scanCoordinatorProvider.notifier)
+              .start(
+                incremental: true,
+                preferredCloudPath: cfg.activeTargetRootPath,
+              );
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('继续整理失败：$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _resumingIds.remove(task.id));
+    }
+  }
+
+  Future<void> _clearCloudRecords() async {
+    if (_clearingCloudRecords) return;
+    setState(() => _clearingCloudRecords = true);
+    try {
+      final cfg = await _offlineSettings.load();
+      await _organizer.clearCloudOfflineRecords(cfg);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已清理云端已完成/失败离线记录')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('清理失败：$e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _clearingCloudRecords = false);
+    }
+  }
 
   void _reload() {
     if (!mounted) return;
@@ -197,54 +264,261 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
 
   @override
   Widget build(BuildContext context) {
-    // Watch active downloads so in-flight items appear alongside finished ones.
     final tasks = ref.watch(downloadManagerProvider);
-    return Scaffold(
-      appBar: const SysAppBar(title: Text('下载管理')),
-      body: FutureBuilder<List<DownloadDetail>>(
-        future: _future,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snapshot.hasError) {
-            return Center(child: Text('加载失败: ${snapshot.error}'));
-          }
-          final done = snapshot.data ?? const [];
-          // URIs already saved to disk — don't duplicate them as "in progress".
-          final savedUris = done.map((entry) => entry.smbUri).toSet();
-          final active = tasks.where(
-            (task) => task.active && !savedUris.contains(task.sourceUri),
-          );
-
-          if (done.isEmpty && active.isEmpty) {
-            return const KurakoEmptyState(
-              icon: Icons.download_for_offline_outlined,
-              title: '还没有离线视频',
-              description: '在番剧详情中下载网络视频，之后可以在这里离线观看。',
-            );
-          }
-
-          final groups = _groupByAnime(done);
-          return KurakoPageList(
-            children: [
-              Text('${done.length} 个已下载视频 · ${active.length} 个进行中任务'),
-              const SizedBox(height: 12),
-              for (final t in active) _ActiveTile(task: t),
-              for (final g in groups)
-                _AnimeGroup(
-                  group: g,
-                  fmtSize: _fmtSize,
-                  fileName: _fileName,
-                  deletingIds: _deletingIds,
-                  onPlay: _playDownloaded,
-                  onDelete: _delete,
-                ),
-              const SizedBox(height: 16),
+    return DefaultTabController(
+      length: 2,
+      initialIndex: widget.initialTab.clamp(0, 1),
+      child: Scaffold(
+        appBar: const SysAppBar(
+          title: Text('下载管理'),
+          bottom: TabBar(
+            tabs: [
+              Tab(text: '云端离线队列'),
+              Tab(text: '本地缓存'),
             ],
-          );
-        },
+          ),
+        ),
+        body: TabBarView(
+          children: [
+            _buildOfflineQueueTab(context),
+            FutureBuilder<List<DownloadDetail>>(
+              future: _future,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (snapshot.hasError) {
+                  return Center(child: Text('加载失败: ${snapshot.error}'));
+                }
+                final done = snapshot.data ?? const [];
+                final savedUris = done.map((entry) => entry.smbUri).toSet();
+                final active = tasks.where(
+                  (task) => task.active && !savedUris.contains(task.sourceUri),
+                );
+
+                if (done.isEmpty && active.isEmpty) {
+                  return const KurakoEmptyState(
+                    icon: Icons.download_for_offline_outlined,
+                    title: '还没有离线视频',
+                    description: '在番剧详情中下载网络视频，之后可以在这里离线观看。',
+                  );
+                }
+
+                final groups = _groupByAnime(done);
+                return KurakoPageList(
+                  children: [
+                    Text('${done.length} 个已下载视频 · ${active.length} 个进行中任务'),
+                    const SizedBox(height: 12),
+                    for (final t in active) _ActiveTile(task: t),
+                    for (final g in groups)
+                      _AnimeGroup(
+                        group: g,
+                        fmtSize: _fmtSize,
+                        fileName: _fileName,
+                        deletingIds: _deletingIds,
+                        onPlay: _playDownloaded,
+                        onDelete: _delete,
+                      ),
+                    const SizedBox(height: 16),
+                  ],
+                );
+              },
+            ),
+          ],
+        ),
       ),
+    );
+  }
+
+  Widget _buildOfflineQueueTab(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge([_organizer, _offlineSettings]),
+      builder: (context, _) {
+        final queue = _organizer.tasks;
+        final cfg = _offlineSettings.config;
+        final pending = _organizer.pendingCount;
+        if (queue.isEmpty) {
+          return KurakoEmptyState(
+            icon: Icons.cloud_sync_outlined,
+            title: '暂无云端离线任务',
+            description: cfg.isActiveChannelConfigured
+                ? '通过「搜索磁力」或「自动追番」推送的任务会在此显示，随时可点击继续整理。'
+                : '请先登录 115 网盘或配置离线通道。',
+            action: cfg.isActiveChannelConfigured
+                ? null
+                : FilledButton.tonalIcon(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            const MagnetOfflineSettingsPage(embedded: false),
+                      ),
+                    ),
+                    icon: const Icon(Icons.tune_rounded, size: 18),
+                    label: const Text('前往配置'),
+                  ),
+          );
+        }
+        return KurakoPageList(
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '共 ${queue.length} 项 · 待整理 $pending 项',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () => unawaited(_organizer.clearFinishedTasks()),
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 16),
+                  label: const Text('清理已完成/失败'),
+                ),
+                if (cfg.isActiveChannelConfigured)
+                  TextButton.icon(
+                    onPressed: _clearingCloudRecords ? null : _clearCloudRecords,
+                    icon: _clearingCloudRecords
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.cloud_off_outlined, size: 16),
+                    label: const Text('清理云端记录'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            for (final task in queue) ...[
+              Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                shape: KurakoShapes.card,
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              task.animeTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: task.status == OfflineQueueStatus.completed
+                                  ? cs.primaryContainer
+                                  : task.status == OfflineQueueStatus.failed
+                                  ? cs.errorContainer
+                                  : cs.secondaryContainer,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              task.status.label,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color:
+                                    task.status == OfflineQueueStatus.completed
+                                    ? cs.onPrimaryContainer
+                                    : task.status == OfflineQueueStatus.failed
+                                    ? cs.onErrorContainer
+                                    : cs.onSecondaryContainer,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        task.magnetTitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      if (task.statusMessage.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          task.statusMessage,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: task.status == OfflineQueueStatus.failed
+                                ? cs.error
+                                : cs.primary,
+                          ),
+                        ),
+                      ],
+                      if (task.targetDir.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          '目标：${task.targetDir}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          if (task.status == OfflineQueueStatus.downloading ||
+                              task.status == OfflineQueueStatus.failed)
+                            FilledButton.tonalIcon(
+                              onPressed: _resumingIds.contains(task.id)
+                                  ? null
+                                  : () => _resumeOfflineTask(task),
+                              icon: _resumingIds.contains(task.id)
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.sync_rounded, size: 16),
+                              label: const Text('继续整理'),
+                            ),
+                          const SizedBox(width: 6),
+                          IconButton(
+                            tooltip: '移除记录',
+                            icon: Icon(
+                              Icons.delete_outline,
+                              size: 20,
+                              color: cs.error,
+                            ),
+                            onPressed: () =>
+                                unawaited(_organizer.removeQueueTask(task.id)),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+          ],
+        );
+      },
     );
   }
 

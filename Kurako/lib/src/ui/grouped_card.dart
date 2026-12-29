@@ -19,11 +19,13 @@ class SettingsGroupCard extends StatelessWidget {
   const SettingsGroupCard({
     super.key,
     this.title,
+    this.trailing,
     required this.children,
     this.segmented = true,
   });
 
   final String? title;
+  final Widget? trailing;
   final List<Widget> children;
   final bool segmented;
 
@@ -57,14 +59,22 @@ class SettingsGroupCard extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (title != null)
+        if (title != null || trailing != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 8, 4, 12),
-            child: Text(
-              title!,
-              style: theme.textTheme.titleMedium?.copyWith(
-                color: theme.colorScheme.primary,
-              ),
+            child: Row(
+              children: [
+                if (title != null)
+                  Expanded(
+                    child: Text(
+                      title!,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        color: theme.colorScheme.primary,
+                      ),
+                    ),
+                  ),
+                ?trailing,
+              ],
             ),
           ),
         if (segmented)

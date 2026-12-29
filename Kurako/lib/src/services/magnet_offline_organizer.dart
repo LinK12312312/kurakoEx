@@ -424,7 +424,6 @@ String? shouldStripCloudFile(CloudFileEntry file, MagnetOfflineConfig config) {
   return null;
 }
 
-@visibleForTesting
 int? extractEpisodeNumberFromFileName(String fileName) {
   final stem = p.basenameWithoutExtension(fileName);
   // Strip resolution / codec / bit-depth / audio / year / CRC noise using
@@ -1916,7 +1915,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
       );
       task = task.copyWith(
         status: OfflineQueueStatus.downloading,
-        statusMessage: '已提交至 ${config.channel.label}，等待云端离线完成（最多轮询 60 秒）...',
+        statusMessage: '已提交至 ${config.channelLabel}，等待云端离线完成（最多轮询 60 秒）...',
       );
       _upsertTask(task);
       onProgress?.call(task);

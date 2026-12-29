@@ -158,81 +158,18 @@ class _SubtitleSettingsPageState extends ConsumerState<SubtitleSettingsPage>
         maxWidth: 840,
         children: [
           SettingsGroupCard(
-            title: '同目录字幕自动匹配',
+            title: '自动匹配外挂字幕',
             children: [
               SwitchListTile(
                 secondary: const Icon(Icons.subtitles_outlined),
-                title: const Text('自动加载同目录外挂字幕'),
-                subtitle: const Text(
-                  '仅匹配视频同一级目录下的字幕文件，不扫描子目录',
-                ),
+                title: const Text('自动加载同目录字幕'),
                 value: config.autoLoadEnabled,
                 onChanged: (v) =>
                     notifier.update(config.copyWith(autoLoadEnabled: v)),
               ),
-              SwitchListTile(
-                secondary: const Icon(Icons.check_circle_outline),
-                title: const Text('完全同名匹配'),
-                subtitle: const Text('如「第01集.mkv」匹配「第01集.ass」'),
-                value: config.exactStemMatch,
-                onChanged: rulesEnabled
-                    ? (v) => notifier.update(config.copyWith(exactStemMatch: v))
-                    : null,
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.segment_outlined),
-                title: const Text('同名前缀与语言后缀匹配'),
-                subtitle: const Text(
-                  '如「Show 01.mkv」匹配「Show 01.sc.ass」「Show 01 [简体].ass」',
-                ),
-                value: config.prefixMatch,
-                onChanged: rulesEnabled
-                    ? (v) => notifier.update(config.copyWith(prefixMatch: v))
-                    : null,
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.auto_fix_high_outlined),
-                title: const Text('番名与集数智能匹配'),
-                subtitle: const Text(
-                  '自动剥离字幕组、分辨率与编码标签，番名与集数一致即匹配',
-                ),
-                value: config.titleAndEpisodeMatch,
-                onChanged: rulesEnabled
-                    ? (v) => notifier.update(
-                          config.copyWith(titleAndEpisodeMatch: v),
-                        )
-                    : null,
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.pin_outlined),
-                title: const Text('仅匹配末尾集数（防番名数字干扰）'),
-                subtitle: const Text(
-                  '仅比对末尾集数，自动跳过番名中间数字（如 86、100）、年份与分辨率；适合中/日/英不同译名',
-                ),
-                value: config.trailingEpisodeOnlyMatch,
-                onChanged: rulesEnabled
-                    ? (v) => notifier.update(
-                          config.copyWith(trailingEpisodeOnlyMatch: v),
-                        )
-                    : null,
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.movie_outlined),
-                title: const Text('单视频目录兜底'),
-                subtitle: const Text(
-                  '同目录仅有 1 个视频时，自动加载该目录下全部字幕文件（适合剧场版/OVA）',
-                ),
-                value: config.singleVideoFallback,
-                onChanged: rulesEnabled
-                    ? (v) => notifier.update(
-                          config.copyWith(singleVideoFallback: v),
-                        )
-                    : null,
-              ),
               ListTile(
                 leading: const Icon(Icons.translate_outlined),
-                title: const Text('简繁字幕优先排序'),
-                subtitle: const Text('有多个匹配字幕时默认优先选中的语言变体'),
+                title: const Text('简繁优先'),
                 trailing: DropdownButton<String>(
                   value: config.scriptPreference,
                   underline: const SizedBox.shrink(),
@@ -247,16 +184,73 @@ class _SubtitleSettingsPageState extends ConsumerState<SubtitleSettingsPage>
                       : null,
                   items: const [
                     DropdownMenuItem(value: 'auto', child: Text('跟随系统')),
-                    DropdownMenuItem(value: 'sc', child: Text('简体中文优先')),
-                    DropdownMenuItem(value: 'tc', child: Text('繁体中文优先')),
+                    DropdownMenuItem(value: 'sc', child: Text('简体优先')),
+                    DropdownMenuItem(value: 'tc', child: Text('繁体优先')),
                   ],
                 ),
               ),
-              const ListTile(
-                leading: Icon(Icons.info_outline),
-                title: Text('找不到自动匹配的字幕？'),
-                subtitle: Text(
-                  '播放时点击字幕轨的「添加外挂字幕」，可直接从「当前目录字幕」列表中一键选择并保留原始字幕名称。',
+              Theme(
+                data: Theme.of(
+                  context,
+                ).copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  initiallyExpanded: false,
+                  leading: const Icon(Icons.tune_rounded),
+                  title: const Text('高级匹配规则'),
+                  children: [
+                    SwitchListTile(
+                      secondary: const Icon(Icons.check_circle_outline),
+                      title: const Text('完全同名匹配'),
+                      value: config.exactStemMatch,
+                      onChanged: rulesEnabled
+                          ? (v) => notifier.update(
+                              config.copyWith(exactStemMatch: v),
+                            )
+                          : null,
+                    ),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.segment_outlined),
+                      title: const Text('前缀与语言后缀匹配'),
+                      value: config.prefixMatch,
+                      onChanged: rulesEnabled
+                          ? (v) => notifier.update(
+                              config.copyWith(prefixMatch: v),
+                            )
+                          : null,
+                    ),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.auto_fix_high_outlined),
+                      title: const Text('番名与集数智能匹配'),
+                      value: config.titleAndEpisodeMatch,
+                      onChanged: rulesEnabled
+                          ? (v) => notifier.update(
+                              config.copyWith(titleAndEpisodeMatch: v),
+                            )
+                          : null,
+                    ),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.pin_outlined),
+                      title: const Text('仅匹配末尾集数'),
+                      subtitle: const Text('适合中/日/英不同译名'),
+                      value: config.trailingEpisodeOnlyMatch,
+                      onChanged: rulesEnabled
+                          ? (v) => notifier.update(
+                              config.copyWith(trailingEpisodeOnlyMatch: v),
+                            )
+                          : null,
+                    ),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.movie_outlined),
+                      title: const Text('单视频目录兜底'),
+                      subtitle: const Text('剧场版 / OVA 自动加载同目录全部字幕'),
+                      value: config.singleVideoFallback,
+                      onChanged: rulesEnabled
+                          ? (v) => notifier.update(
+                              config.copyWith(singleVideoFallback: v),
+                            )
+                          : null,
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -270,7 +264,7 @@ class _SubtitleSettingsPageState extends ConsumerState<SubtitleSettingsPage>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'API Token（加密存储在系统安全凭据库中）',
+                      'API Token',
                       style: Theme.of(context).textTheme.labelMedium?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
@@ -356,8 +350,8 @@ class _SubtitleSettingsPageState extends ConsumerState<SubtitleSettingsPage>
                 title: const Text('字幕字体管理'),
                 subtitle: Text(
                   _fontCount == null
-                      ? '导入 TTF / OTF / TTC 或 ZIP / RAR / 7Z 字体包以渲染 ASS 特效字幕'
-                      : '已导入 $_fontCount 个字体（${SubtitleFontService.formatBytes(_fontTotalBytes)}）· 支持直接导入 ZIP / RAR / 7Z 字体包',
+                      ? '支持导入字体文件及 ZIP / RAR / 7Z 字体包'
+                      : '已导入 $_fontCount 个字体（${SubtitleFontService.formatBytes(_fontTotalBytes)}）',
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: _openFontManager,
@@ -377,8 +371,8 @@ class _SubtitleSettingsPageState extends ConsumerState<SubtitleSettingsPage>
                   title: const Text('所有文件访问权限'),
                   subtitle: Text(
                     _hasAllFilesAccess == true
-                        ? '已授予：mpv 内置文件选择器可直接浏览本机 .ass / .srt 等字幕文件'
-                        : '未授予：Android 11+ 会对内置选择器隐藏非媒体文件，授权后无需再跳转系统文件管理器',
+                        ? '已授权'
+                        : '授权后内置选择器可直接浏览本机字幕文件',
                   ),
                   trailing: FilledButton.tonal(
                     onPressed: _requestAllFilesAccess,

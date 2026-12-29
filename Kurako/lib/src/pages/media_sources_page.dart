@@ -77,8 +77,16 @@ class _WebDavScanRulesCardState extends ConsumerState<WebDavScanRulesCard> {
     _syncControllers(rules);
 
     return SettingsGroupCard(
-      title: 'WebDAV 扫描规则',
+      title: '云端与网络扫描规则（115 / WebDAV）',
       children: [
+        Theme(
+          data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+          child: ExpansionTile(
+            initiallyExpanded: false,
+            leading: const Icon(Icons.filter_alt_outlined),
+            title: const Text('高级扫描过滤'),
+            subtitle: const Text('按需过滤隐藏目录、小视频与杂项'),
+            children: [
         SwitchListTile(
           secondary: const Icon(Icons.visibility_off_outlined),
           title: const Text('跳过隐藏文件夹'),
@@ -314,6 +322,9 @@ class _WebDavScanRulesCardState extends ConsumerState<WebDavScanRulesCard> {
                 ),
               ),
           ],
+        ),
+            ],
+          ),
         ),
       ],
     );

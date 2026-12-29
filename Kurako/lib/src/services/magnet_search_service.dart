@@ -34,7 +34,6 @@ class MagnetSourceTestResult {
   final String? error;
 }
 
-@visibleForTesting
 bool hasChineseSubtitleInMagnet({
   required String title,
   String subtitleHint = '',
@@ -184,7 +183,6 @@ String? normalizeInfoHash(String? raw) {
   return null;
 }
 
-@visibleForTesting
 String? extractInfoHashFromText(String text) {
   if (text.isEmpty) return null;
   for (final pattern in [
@@ -220,7 +218,6 @@ String unescapeXmlEntities(String input) {
   return out.trim();
 }
 
-@visibleForTesting
 int? parseSizeToBytes(String? raw) {
   if (raw == null || raw.trim().isEmpty) return null;
   final m = RegExp(
@@ -257,7 +254,6 @@ String formatBytes(int? bytes) {
   return '${(bytes / 1024).toStringAsFixed(0)} KB';
 }
 
-@visibleForTesting
 ({
   String subgroup,
   bool isCollection,
@@ -421,7 +417,6 @@ DateTime? _parseRssDate(String? raw) {
   }
 }
 
-@visibleForTesting
 List<MagnetSearchItem> parseAnimeGardenJson(String rawJson) {
   final decoded = jsonDecode(rawJson);
   final list = decoded is Map ? decoded['resources'] : null;
@@ -471,7 +466,6 @@ List<MagnetSearchItem> parseAnimeGardenJson(String rawJson) {
   return out;
 }
 
-@visibleForTesting
 List<MagnetSearchItem> parseRssItems(
   String xml, {
   required String sourceLabel,

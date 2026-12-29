@@ -160,7 +160,12 @@ String normalizeBangumiCoverUrl(
   final uri = Uri.tryParse(raw);
   if (uri == null || !{'http', 'https'}.contains(uri.scheme)) return raw;
   if (uri.userInfo.isNotEmpty || uri.hasPort) return raw;
-  if (!{'lain.bgm.tv', 'bgmimg.anibt.net', mirrorHost}.contains(uri.host)) {
+  if (!{
+    'lain.bgm.tv',
+    'bgmimg.anibt.net',
+    'lain.agm.lat',
+    mirrorHost,
+  }.contains(uri.host)) {
     return raw;
   }
   return uri

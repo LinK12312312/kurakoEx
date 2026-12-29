@@ -4,42 +4,48 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../pages/ani_rss_page.dart';
 import '../pages/magnet_offline_settings_page.dart';
 import '../pages/preferences_page.dart';
-import '../services/ani_rss_service.dart';
+import '../services/auto_chase_service.dart';
 import '../services/magnet_offline_organizer.dart';
 import '../services/magnet_offline_settings.dart';
 import '../services/magnet_search_service.dart';
+import '../services/mikan_direct_source.dart';
 import 'mikan_icon.dart';
 
 /// Badge displayed when a Bangumi subject is already present in the user's
 /// local WebDAV library, helping prevent duplicate downloads.
 class InLibraryStatusPill extends StatelessWidget {
-  const InLibraryStatusPill({super.key, required this.episodeCount});
+  const InLibraryStatusPill({
+    super.key,
+    required this.episodeCount,
+    this.onTap,
+  });
 
   final int episodeCount;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Container(
+    final label = onTap != null
+        ? (episodeCount > 0 ? '已在库中 · $episodeCount 集' : '已在库中')
+        : (episodeCount > 0 ? '已在库中 · $episodeCount 集' : '已在库中');
+    final inner = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: cs.tertiaryContainer.withValues(alpha: 0.8),
-        borderRadius: BorderRadius.circular(999),
-      ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(
-            Icons.check_circle_rounded,
-            size: 14,
+            onTap != null
+                ? Icons.play_arrow_rounded
+                : Icons.check_circle_rounded,
+            size: onTap != null ? 15 : 14,
             color: cs.onTertiaryContainer,
           ),
-          const SizedBox(width: 5),
+          const SizedBox(width: 4),
           Text(
-            episodeCount > 0 ? '已在库中 · $episodeCount 集' : '已在库中',
+            label,
             style: Theme.of(context).textTheme.labelSmall?.copyWith(
               color: cs.onTertiaryContainer,
               fontWeight: FontWeight.w600,
@@ -48,12 +54,33 @@ class InLibraryStatusPill extends StatelessWidget {
         ],
       ),
     );
+    if (onTap == null) {
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          color: cs.tertiaryContainer.withValues(alpha: 0.8),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: inner,
+      );
+    }
+    return Material(
+      color: cs.tertiaryContainer.withValues(alpha: 0.9),
+      borderRadius: BorderRadius.circular(999),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Tooltip(
+          message: '直达番剧库播放',
+          child: inner,
+        ),
+      ),
+    );
   }
 }
 
 /// Fixed-order, uniformly soft tonal action pills placed next to the collection
 /// button in the detail page Hero section:
-/// `[收藏]` → `[搜索磁力]` → `[Ani-RSS]` (never swaps regardless of airing status).
+/// `[收藏]` → `[搜索磁力]` → `[追更]` (never swaps regardless of airing status).
 class SubjectResourceHeroActions extends StatelessWidget {
   const SubjectResourceHeroActions({
     super.key,
@@ -61,14 +88,18 @@ class SubjectResourceHeroActions extends StatelessWidget {
     required this.onOpenMagnetSearch,
     required this.onOpenAniRss,
     this.libraryEpisodeCount,
+    this.onOpenLibraryDetail,
     this.isSubscribedInAniRss = false,
+    this.showAniRssButton = true,
   });
 
   final Widget collectionButton;
   final VoidCallback onOpenMagnetSearch;
   final VoidCallback onOpenAniRss;
   final int? libraryEpisodeCount;
+  final VoidCallback? onOpenLibraryDetail;
   final bool isSubscribedInAniRss;
+  final bool showAniRssButton;
 
   @override
   Widget build(BuildContext context) {
@@ -92,18 +123,22 @@ class SubjectResourceHeroActions extends StatelessWidget {
           icon: const Icon(Icons.bolt_rounded, size: 18),
           label: const Text('搜索磁力'),
         ),
-        FilledButton.tonalIcon(
-          style: compactStyle,
-          onPressed: onOpenAniRss,
-          icon: MikanIcon(
-            size: 17,
-            color: cs.onSecondaryContainer,
-            filled: isSubscribedInAniRss,
+        if (showAniRssButton)
+          FilledButton.tonalIcon(
+            style: compactStyle,
+            onPressed: onOpenAniRss,
+            icon: MikanIcon(
+              size: 17,
+              color: cs.onSecondaryContainer,
+              filled: isSubscribedInAniRss,
+            ),
+            label: Text(isSubscribedInAniRss ? '已追更' : '自动追番'),
           ),
-          label: Text(isSubscribedInAniRss ? '已托管' : 'Ani-RSS'),
-        ),
         if (libraryEpisodeCount != null)
-          InLibraryStatusPill(episodeCount: libraryEpisodeCount!),
+          InLibraryStatusPill(
+            episodeCount: libraryEpisodeCount!,
+            onTap: onOpenLibraryDetail,
+          ),
       ],
     );
   }
@@ -327,7 +362,7 @@ class _MagnetSearchDialogState extends State<_MagnetSearchDialog> {
         builder: (ctx) => AlertDialog(
           title: const Text('尚未配置入库通道'),
           content: Text(
-            '当前首选通道为 ${cfg.channel.label}，请先在「磁力与离线入库设置」中填写地址与账号信息。',
+            '尚未登录 ${cfg.channelLabel}，请先在「磁力与离线入库设置」中扫码登录 115 账号。',
           ),
           actions: [
             TextButton(
@@ -961,8 +996,8 @@ class _MagnetSearchDialogState extends State<_MagnetSearchDialog> {
                   context,
                   '入库通道',
                   cfg.isActiveChannelConfigured
-                      ? cfg.channel.label
-                      : '${cfg.channel.label}（未配置）',
+                      ? cfg.channelLabel
+                      : '${cfg.channelLabel}（未登录）',
                   highlight: cfg.isActiveChannelConfigured,
                 ),
                 const SizedBox(height: 6),
@@ -1688,7 +1723,7 @@ class _MultiSeasonConfirmDialogState extends State<_MultiSeasonConfirmDialog> {
 }
 
 // ===========================================================================
-// 2. Standalone Ani-RSS Subscription Dialog (ZERO magnet search UI)
+// 2. Auto-Chase Subscribe Dialog (Option A: Built-in default + External Ani-RSS)
 // ===========================================================================
 
 Future<void> showAniRssSubscribeDialog(
@@ -1697,6 +1732,13 @@ Future<void> showAniRssSubscribeDialog(
   required String animeTitle,
   required String originalTitle,
   int? libraryEpisodeCount,
+  String? airDate,
+  int? airWeekday,
+  int? totalEps,
+  String? coverUrl,
+  bool nsfwMode = false,
+  Future<void> Function()? onOrganizeCompleted,
+  AutoChaseSubscription? existingBuiltinSub,
 }) {
   return showDialog<void>(
     context: context,
@@ -1705,6 +1747,13 @@ Future<void> showAniRssSubscribeDialog(
       animeTitle: animeTitle,
       originalTitle: originalTitle,
       libraryEpisodeCount: libraryEpisodeCount,
+      airDate: airDate,
+      airWeekday: airWeekday,
+      totalEps: totalEps,
+      coverUrl: coverUrl,
+      nsfwMode: nsfwMode,
+      onOrganizeCompleted: onOrganizeCompleted,
+      existingBuiltinSub: existingBuiltinSub,
     ),
   );
 }
@@ -1715,94 +1764,420 @@ class _AniRssSubscribeDialog extends StatefulWidget {
     required this.animeTitle,
     required this.originalTitle,
     this.libraryEpisodeCount,
+    this.airDate,
+    this.airWeekday,
+    this.totalEps,
+    this.coverUrl,
+    this.nsfwMode = false,
+    this.onOrganizeCompleted,
+    this.existingBuiltinSub,
   });
 
   final int subjectId;
   final String animeTitle;
   final String originalTitle;
   final int? libraryEpisodeCount;
+  final String? airDate;
+  final int? airWeekday;
+  final int? totalEps;
+  final String? coverUrl;
+  final bool nsfwMode;
+  final Future<void> Function()? onOrganizeCompleted;
+  final AutoChaseSubscription? existingBuiltinSub;
 
   @override
   State<_AniRssSubscribeDialog> createState() => _AniRssSubscribeDialogState();
 }
 
 class _AniRssSubscribeDialogState extends State<_AniRssSubscribeDialog> {
-  final _aniRss = AniRssService.instance;
+  final _autoChase = AutoChaseService.instance;
+  final _offlineSettings = MagnetOfflineSettingsService.instance;
 
-  bool _loadingGroups = false;
-  String? _groupsError;
-  List<AniRssSourceGroup>? _groups;
-  AniRssSourceGroup? _selectedGroup;
-  bool _subscribing = false;
-  String? _subscribeStatus;
-  bool _subscribeDone = false;
+  // --- Built-in Mikan-direct state ---
+  final _mikanDirect = MikanDirectSource.instance;
+  bool _discoveringGroups = false;
+  String? _builtinGroupsError;
+  MikanBangumiDiscoveryResult? _mikanResult;
+  MikanSubgroupFeed? _selectedFeed;
+  bool _useCustomRss = false;
+  bool _testingCustomRss = false;
+  List<MagnetSearchItem> _customRssItems = const [];
+  String? _customRssError;
+  bool _builtinInitialized = false;
+  String _selectedSubgroup = ''; // empty = 不限字幕组（自动择优）
+  AutoChaseSubtitleMode _subtitleMode = AutoChaseSubtitleMode.simplifiedOnly;
+  bool _singleEpisodeOnly = true;
+  String _preferredResolution = ''; // '' | '1080p' | '2160p'
+  final Set<String> _manualIncludedHashes = {};
+  final Set<String> _manualExcludedHashes = {};
+  late int _season =
+      widget.existingBuiltinSub?.season ??
+      detectSeasonFromTitles(widget.animeTitle, widget.originalTitle);
+  late int _episodeOffset = widget.existingBuiltinSub?.episodeOffset ?? 0;
+  late final TextEditingController _customRssCtrl = TextEditingController(
+    text: widget.existingBuiltinSub?.sourceType == 'customRss'
+        ? (widget.existingBuiltinSub?.rssUrl ?? '')
+        : '',
+  );
+  late final TextEditingController _startAfterCtrl = TextEditingController(
+    text:
+        (widget.existingBuiltinSub?.startAfterEpisode ??
+                widget.libraryEpisodeCount ??
+                0)
+            .toString(),
+  );
+  late final TextEditingController _includeKwCtrl = TextEditingController(
+    text: (widget.existingBuiltinSub?.includeKeywords ?? const []).join(', '),
+  );
+  late final TextEditingController _excludeKwCtrl = TextEditingController(
+    text: (widget.existingBuiltinSub?.excludeKeywords ?? const []).join(', '),
+  );
+  bool _checkImmediately = true;
+  bool _savingBuiltin = false;
+  String? _builtinStatus;
+  bool _builtinDone = false;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_loadAniRssGroups());
+    for (final c in [_startAfterCtrl, _includeKwCtrl, _excludeKwCtrl]) {
+      c.addListener(_onRuleTextChanged);
+    }
+    unawaited(_bootstrapBuiltin());
   }
 
-  Future<void> _loadAniRssGroups() async {
-    await _aniRss.loadConfig();
-    if (!_aniRss.config.isConfigured) {
-      if (mounted) setState(() => _groups = null);
-      return;
+  void _onRuleTextChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    for (final c in [_startAfterCtrl, _includeKwCtrl, _excludeKwCtrl]) {
+      c.removeListener(_onRuleTextChanged);
     }
+    _customRssCtrl.dispose();
+    _startAfterCtrl.dispose();
+    _includeKwCtrl.dispose();
+    _excludeKwCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _bootstrapBuiltin() async {
+    await Future.wait([_autoChase.load(), _offlineSettings.load()]);
+    if (!mounted) return;
+    final existing =
+        widget.existingBuiltinSub ??
+        _autoChase.findBySubject(
+          subjectId: widget.subjectId,
+          title: widget.animeTitle,
+        );
+    if (existing != null && !_builtinInitialized) {
+      _selectedSubgroup = existing.subgroup;
+      _subtitleMode = existing.subtitleMode;
+      _singleEpisodeOnly = existing.singleEpisodeOnly;
+      _preferredResolution = existing.preferredResolution;
+      _season = existing.season;
+      _episodeOffset = existing.episodeOffset;
+      _startAfterCtrl.text = existing.startAfterEpisode.toString();
+      _includeKwCtrl.text = existing.includeKeywords.join(', ');
+      _excludeKwCtrl.text = existing.excludeKeywords.join(', ');
+      if (existing.sourceType == 'customRss' && existing.rssUrl.isNotEmpty) {
+        _useCustomRss = true;
+        _customRssCtrl.text = existing.rssUrl;
+      }
+    }
+    _builtinInitialized = true;
+    _checkImmediately = _offlineSettings.config.isActiveChannelConfigured;
+    setState(() {});
+    if (_useCustomRss && _customRssCtrl.text.trim().isNotEmpty) {
+      unawaited(_fetchCustomRss());
+    } else {
+      unawaited(
+        _discoverMikanFeeds(
+          forceBangumiId: existing?.mikanBangumiId.isNotEmpty == true
+              ? existing!.mikanBangumiId
+              : null,
+        ),
+      );
+    }
+  }
+
+  Future<void> _discoverMikanFeeds({String? forceBangumiId}) async {
     setState(() {
-      _loadingGroups = true;
-      _groupsError = null;
+      _discoveringGroups = true;
+      _builtinGroupsError = null;
     });
     try {
-      final fetched = await _aniRss.fetchMikanGroupsForSubject(
+      final res = await _mikanDirect.discoverForSubject(
         bgmSubjectId: widget.subjectId,
         title: widget.animeTitle,
         originalTitle: widget.originalTitle,
+        customMirrorHost: _offlineSettings.config.mikanMirrorHost,
+        forceBangumiId: forceBangumiId,
       );
       if (!mounted) return;
+      final existing =
+          widget.existingBuiltinSub ??
+          _autoChase.findBySubject(
+            subjectId: widget.subjectId,
+            title: widget.animeTitle,
+          );
+      MikanSubgroupFeed? picked;
+      if (res.groups.isNotEmpty) {
+        if (existing != null && existing.mikanSubgroupId.isNotEmpty) {
+          picked = res.groups
+              .where((g) => g.subgroupId == existing.mikanSubgroupId)
+              .firstOrNull;
+        }
+        if (picked == null && _selectedSubgroup.isNotEmpty) {
+          picked = res.groups
+              .where(
+                (g) =>
+                    g.subgroupName.toLowerCase() ==
+                    _selectedSubgroup.toLowerCase(),
+              )
+              .firstOrNull;
+        }
+        picked ??= res.groups.first;
+      }
       setState(() {
-        _groups = fetched;
-        _selectedGroup = fetched.isNotEmpty ? fetched.first : null;
-        _loadingGroups = false;
+        _mikanResult = res;
+        _selectedFeed = picked;
+        _manualIncludedHashes.clear();
+        _manualExcludedHashes.clear();
+        if (picked != null && picked.subgroupId != 'all') {
+          _selectedSubgroup = picked.subgroupName;
+        } else if (picked != null && picked.subgroupId == 'all') {
+          _selectedSubgroup = '';
+        }
+        _discoveringGroups = false;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _loadingGroups = false;
-        _groupsError = e.toString().replaceFirst('HttpException: ', '');
+        _discoveringGroups = false;
+        _builtinGroupsError = e.toString().replaceFirst('HttpException: ', '');
       });
     }
   }
 
-  Future<void> _subscribeSelectedGroup() async {
-    final group = _selectedGroup;
-    if (group == null || _subscribing) return;
-    HapticFeedback.lightImpact();
+  Future<void> _fetchCustomRss() async {
+    final url = _customRssCtrl.text.trim();
+    if (url.isEmpty) {
+      setState(() {
+        _customRssError = '请输入有效的 RSS 地址';
+        _customRssItems = const [];
+      });
+      return;
+    }
     setState(() {
-      _subscribing = true;
-      _subscribeDone = false;
-      _subscribeStatus = '正在解析「${group.name}」RSS 并推送至路由器 Ani-RSS...';
+      _testingCustomRss = true;
+      _customRssError = null;
     });
     try {
-      await _aniRss.subscribeMikanGroup(
-        group: group,
-        bgmSubjectId: widget.subjectId,
+      final items = await _mikanDirect.fetchFeedItems(
+        rssUrl: url,
+        sourceType: 'customRss',
+        customMirrorHost: _offlineSettings.config.mikanMirrorHost,
       );
       if (!mounted) return;
       setState(() {
-        _subscribing = false;
-        _subscribeDone = true;
-        _subscribeStatus = '已推送至路由器 Ani-RSS（${group.name}）';
+        _customRssItems = items;
+        _manualIncludedHashes.clear();
+        _manualExcludedHashes.clear();
+        _testingCustomRss = false;
+        if (items.isEmpty) {
+          _customRssError = '未从该 RSS 中解析到可用条目';
+        }
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _subscribing = false;
-        _subscribeDone = false;
-        _subscribeStatus =
-            '推送失败：${e.toString().replaceFirst('HttpException: ', '')}';
+        _testingCustomRss = false;
+        _customRssError = e.toString().replaceFirst('HttpException: ', '');
       });
     }
+  }
+
+  List<String> _splitKeywords(String raw) => raw
+      .split(RegExp(r'[,，、;；]'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+
+  AutoChaseSubscription _buildDraftSubscription(
+    AutoChaseSubscription? existing,
+  ) {
+    final startAfter = int.tryParse(_startAfterCtrl.text.trim()) ?? 0;
+    final activeRss = _useCustomRss
+        ? _customRssCtrl.text.trim()
+        : (_selectedFeed?.rssUrl ?? existing?.rssUrl ?? '');
+    final activeSourceType = _useCustomRss
+        ? 'customRss'
+        : (_selectedFeed?.sourceType ??
+              _mikanResult?.sourceType ??
+              existing?.sourceType ??
+              'mikan');
+    final activeBangumiId = _useCustomRss
+        ? ''
+        : (_mikanResult?.selectedCandidate?.bangumiId ??
+              existing?.mikanBangumiId ??
+              '');
+    final activeSubgroupId = _useCustomRss
+        ? 'custom'
+        : (_selectedFeed?.subgroupId ?? existing?.mikanSubgroupId ?? '');
+    final activeSubgroupName = _useCustomRss
+        ? '自定义 RSS'
+        : (_selectedFeed != null
+              ? (_selectedFeed!.subgroupId == 'all'
+                    ? ''
+                    : _selectedFeed!.subgroupName)
+              : _selectedSubgroup.trim());
+
+    return AutoChaseSubscription(
+      id: existing?.id ?? 'bgm_${widget.subjectId}',
+      subjectId: widget.subjectId,
+      title: widget.animeTitle,
+      originalTitle: widget.originalTitle,
+      coverUrl: widget.coverUrl ?? existing?.coverUrl ?? '',
+      airDate: widget.airDate ?? existing?.airDate ?? '',
+      airWeekday: widget.airWeekday ?? existing?.airWeekday,
+      totalEps: widget.totalEps ?? existing?.totalEps ?? 0,
+      season: _season,
+      subgroup: activeSubgroupName,
+      rssUrl: activeRss,
+      sourceType: activeSourceType,
+      mikanBangumiId: activeBangumiId,
+      mikanSubgroupId: activeSubgroupId,
+      subtitleMode: _subtitleMode,
+      preferredResolution: _preferredResolution,
+      singleEpisodeOnly: _singleEpisodeOnly,
+      includeKeywords: _splitKeywords(_includeKwCtrl.text),
+      excludeKeywords: _splitKeywords(_excludeKwCtrl.text),
+      episodeOffset: _episodeOffset,
+      startAfterEpisode: startAfter < 0 ? 0 : startAfter,
+      downloadedEpisodes: existing?.downloadedEpisodes ?? const {},
+      downloadedHashes: existing?.downloadedHashes ?? const {},
+      skippedEpisodes: existing?.skippedEpisodes ?? const {},
+      skippedHashes: existing?.skippedHashes ?? const {},
+      enabled: true,
+      lastCheckedAt: existing?.lastCheckedAt,
+      lastStatus: existing?.lastStatus ?? '',
+      createdAt: existing?.createdAt ?? DateTime.now(),
+    );
+  }
+
+  bool _isPreviewChecked(AutoChasePreviewItem pv) {
+    final h = pv.item.infoHash.trim().toLowerCase();
+    if (_manualIncludedHashes.contains(h)) return true;
+    if (_manualExcludedHashes.contains(h)) return false;
+    return pv.willDownload;
+  }
+
+  Future<void> _saveBuiltin() async {
+    if (_savingBuiltin) return;
+    HapticFeedback.lightImpact();
+    final existing =
+        widget.existingBuiltinSub ??
+        _autoChase.findBySubject(
+          subjectId: widget.subjectId,
+          title: widget.animeTitle,
+        );
+    final baseSub = _buildDraftSubscription(existing);
+    final rawItems = _useCustomRss
+        ? _customRssItems
+        : (_selectedFeed?.items ?? const <MagnetSearchItem>[]);
+    final previews = evaluateAutoChasePreview(sub: baseSub, items: rawItems);
+
+    final checkedItems = <AutoChaseMatchedEpisode>[];
+    final nextSkippedEps = Set<int>.from(existing?.skippedEpisodes ?? const {});
+    final nextSkippedHashes = Set<String>.from(
+      existing?.skippedHashes ?? const {},
+    );
+
+    for (final pv in previews) {
+      final h = pv.item.infoHash.trim().toLowerCase();
+      final checked = _isPreviewChecked(pv);
+      if (checked) {
+        checkedItems.add(
+          AutoChaseMatchedEpisode(episodeNo: pv.parsedEpisode, item: pv.item),
+        );
+        if (pv.parsedEpisode != null) nextSkippedEps.remove(pv.parsedEpisode);
+        if (h.isNotEmpty) nextSkippedHashes.remove(h);
+      } else if (pv.willDownload || _manualExcludedHashes.contains(h)) {
+        if (pv.parsedEpisode != null) nextSkippedEps.add(pv.parsedEpisode!);
+        if (h.isNotEmpty) nextSkippedHashes.add(h);
+      }
+    }
+
+    // Also keep any episode un-skipped if the user checked at least one release
+    // for that episode number (e.g. checked simplified, unchecked traditional).
+    for (final c in checkedItems) {
+      if (c.episodeNo != null) nextSkippedEps.remove(c.episodeNo);
+    }
+
+    checkedItems.sort((a, b) {
+      if (a.episodeNo == null && b.episodeNo == null) return 0;
+      if (a.episodeNo == null) return 1;
+      if (b.episodeNo == null) return -1;
+      return a.episodeNo!.compareTo(b.episodeNo!);
+    });
+
+    final sub = baseSub.copyWith(
+      skippedEpisodes: nextSkippedEps,
+      skippedHashes: nextSkippedHashes,
+    );
+
+    setState(() {
+      _savingBuiltin = true;
+      _builtinDone = false;
+      _builtinStatus = _checkImmediately && checkedItems.isNotEmpty
+          ? '已保存追更规则，正在推送所选 ${checkedItems.length} 项...'
+          : '正在保存追更规则...';
+    });
+
+    final saved = await _autoChase.upsertSubscription(sub);
+    if (!mounted) return;
+
+    if (!_checkImmediately ||
+        !_offlineSettings.config.isActiveChannelConfigured) {
+      setState(() {
+        _savingBuiltin = false;
+        _builtinDone = true;
+        _builtinStatus = existing != null ? '已更新内置追更规则' : '已加入内置追更列表';
+      });
+      return;
+    }
+
+    if (checkedItems.isEmpty) {
+      setState(() {
+        _savingBuiltin = false;
+        _builtinDone = true;
+        _builtinStatus = '已保存追更规则，已跳过当前旧集，后续有新集将自动入库';
+      });
+      return;
+    }
+
+    final report = await _autoChase.submitSelectedItems(
+      saved.id,
+      checkedItems,
+      onOrganizeCompleted: widget.onOrganizeCompleted,
+    );
+    if (!mounted) return;
+    setState(() {
+      _savingBuiltin = false;
+      _builtinDone = true;
+      if (report.skippedCooldown) {
+        _builtinStatus = '已保存追更规则；当前 115 处于风控冷却期，稍后自动恢复提交';
+      } else if (report.submittedCount > 0) {
+        _builtinStatus =
+            '已保存并自动推送所选 ${report.submittedCount} 项（已入库 ${report.completedCount} 项）';
+      } else if (report.errors.isNotEmpty) {
+        _builtinStatus = '已保存追更规则；推送提示：${report.errors.first}';
+      } else {
+        _builtinStatus = '已保存追更规则';
+      }
+    });
   }
 
   @override
@@ -1819,13 +2194,13 @@ class _AniRssSubscribeDialogState extends State<_AniRssSubscribeDialog> {
       clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxWidth: math.min(size.width * 0.86, 920),
-          maxHeight: math.min(size.height * 0.84, 660),
+          maxWidth: math.min(size.width * 0.92, 1040),
+          maxHeight: math.min(size.height * 0.9, 760),
         ),
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(22, 14, 12, 12),
+              padding: const EdgeInsets.fromLTRB(22, 14, 12, 10),
               child: Row(
                 children: [
                   MikanIcon(size: 20, color: cs.primary, filled: true),
@@ -1838,7 +2213,7 @@ class _AniRssSubscribeDialogState extends State<_AniRssSubscribeDialog> {
                           children: [
                             Flexible(
                               child: Text(
-                                '${widget.animeTitle} · Ani-RSS 追更',
+                                '${widget.animeTitle} · 自动追番',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.titleLarge?.copyWith(
@@ -1868,16 +2243,6 @@ class _AniRssSubscribeDialogState extends State<_AniRssSubscribeDialog> {
                     ),
                   ),
                   IconButton(
-                    tooltip: 'Ani-RSS 连接设置',
-                    icon: const Icon(Icons.tune_rounded),
-                    onPressed: () async {
-                      final ok = await showAniRssConfigDialog(context);
-                      if (ok == true && mounted) {
-                        unawaited(_loadAniRssGroups());
-                      }
-                    },
-                  ),
-                  IconButton(
                     icon: const Icon(Icons.close),
                     tooltip: '关闭',
                     onPressed: () => Navigator.of(context).pop(),
@@ -1890,26 +2255,29 @@ class _AniRssSubscribeDialogState extends State<_AniRssSubscribeDialog> {
               child: isWide
                   ? Row(
                       children: [
-                        Expanded(flex: 6, child: _buildGroupListPane(context)),
+                        Expanded(
+                          flex: 5,
+                          child: _buildBuiltinRulePane(context),
+                        ),
                         VerticalDivider(
                           width: 1,
                           color: cs.outlineVariant.withValues(alpha: 0.45),
                         ),
-                        Expanded(flex: 4, child: _buildSummaryPane(context)),
+                        Expanded(
+                          flex: 5,
+                          child: _buildBuiltinSummaryPane(context),
+                        ),
                       ],
                     )
                   : SingleChildScrollView(
                       child: Column(
                         children: [
-                          SizedBox(
-                            height: 320,
-                            child: _buildGroupListPane(context),
-                          ),
+                          _buildBuiltinRulePane(context, shrinkWrap: true),
                           Divider(
                             height: 1,
                             color: cs.outlineVariant.withValues(alpha: 0.45),
                           ),
-                          _buildSummaryPane(context),
+                          _buildBuiltinSummaryPane(context, shrinkWrap: true),
                         ],
                       ),
                     ),
@@ -1920,246 +2288,929 @@ class _AniRssSubscribeDialogState extends State<_AniRssSubscribeDialog> {
     );
   }
 
-  Widget _buildGroupListPane(BuildContext context) {
+  String _formatPreviewDate(DateTime? dt) {
+    if (dt == null) return '';
+    final y = dt.year.toString();
+    final mo = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final h = dt.hour.toString().padLeft(2, '0');
+    final mi = dt.minute.toString().padLeft(2, '0');
+    return '$y/$mo/$d $h:$mi';
+  }
+
+  Widget _buildBuiltinRulePane(
+    BuildContext context, {
+    bool shrinkWrap = false,
+  }) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final res = _mikanResult;
+    final groups = res?.groups ?? const <MikanSubgroupFeed>[];
+    final candidates = res?.candidates ?? const <MikanBangumiCandidate>[];
 
-    if (!_aniRss.config.isConfigured) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              MikanIcon(
-                size: 44,
-                color: cs.primary.withValues(alpha: 0.8),
-                filled: true,
+    final sourceBadge = res == null
+        ? '连接蜜柑计划中...'
+        : res.sourceType == 'animeGarden'
+        ? 'AnimeGarden 兜底'
+        : res.exactBgmMatch
+        ? '蜜柑计划 · 精准匹配 bgm'
+        : '蜜柑计划';
+
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // Source header + custom RSS switch
+        Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: (res?.exactBgmMatch ?? false)
+                    ? cs.primaryContainer
+                    : cs.secondaryContainer,
+                borderRadius: BorderRadius.circular(8),
               ),
-              const SizedBox(height: 12),
-              Text(
-                '尚未配置路由器 Ani-RSS',
-                style: theme.textTheme.titleSmall?.copyWith(
+              child: Text(
+                _useCustomRss ? '自定义 RSS' : sourceBadge,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: (res?.exactBgmMatch ?? false)
+                      ? cs.onPrimaryContainer
+                      : cs.onSecondaryContainer,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: 6),
-              Text(
-                '配置局域网地址与账号密码后，即可在此拉取蜜柑字幕组并一键推送追更',
-                textAlign: TextAlign.center,
+            ),
+            const SizedBox(width: 8),
+            if (_discoveringGroups || _testingCustomRss)
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            const Spacer(),
+            TextButton.icon(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: () {
+                setState(() => _useCustomRss = !_useCustomRss);
+                if (!_useCustomRss && _mikanResult == null) {
+                  unawaited(_discoverMikanFeeds());
+                }
+              },
+              icon: Icon(
+                _useCustomRss ? Icons.auto_awesome_rounded : Icons.rss_feed,
+                size: 15,
+              ),
+              label: Text(_useCustomRss ? '返回蜜柑源' : '自定义 RSS'),
+            ),
+            if (!_useCustomRss)
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: '重新拉取蜜柑字幕组',
+                onPressed: _discoveringGroups
+                    ? null
+                    : () => _discoverMikanFeeds(),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+
+        if (_useCustomRss) ...[
+          TextField(
+            controller: _customRssCtrl,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              labelText: '自定义 RSS 地址',
+              hintText: 'https://mikanani.me/RSS/Bangumi?bangumiId=...',
+              floatingLabelBehavior: FloatingLabelBehavior.always,
+              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: _testingCustomRss ? null : _fetchCustomRss,
+                icon: const Icon(Icons.preview_rounded, size: 16),
+                label: const Text('拉取并预览 RSS'),
+              ),
+              if (_customRssError != null) ...[
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _customRssError!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(color: cs.error),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 12),
+        ] else ...[
+          // Candidate entry switcher when Mikan returns multiple seasons/entries
+          if (candidates.length > 1) ...[
+            DropdownButtonFormField<String>(
+              initialValue: candidates.any(
+                (c) => c.bangumiId == res?.selectedCandidate?.bangumiId,
+              )
+                  ? res!.selectedCandidate!.bangumiId
+                  : candidates.first.bangumiId,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: '切换蜜柑条目',
+                floatingLabelBehavior: FloatingLabelBehavior.always,
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                border: OutlineInputBorder(),
+              ),
+              items: [
+                for (final c in candidates)
+                  DropdownMenuItem<String>(
+                    value: c.bangumiId,
+                    child: Text(
+                      '${c.title} (#${c.bangumiId})',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+              onChanged: (bid) {
+                if (bid == null ||
+                    bid == res?.selectedCandidate?.bangumiId) {
+                  return;
+                }
+                unawaited(_discoverMikanFeeds(forceBangumiId: bid));
+              },
+            ),
+            const SizedBox(height: 10),
+          ] else if (res?.selectedCandidate != null) ...[
+            Text(
+              '条目：${res!.selectedCandidate!.title} (蜜柑 #${res.selectedCandidate!.bangumiId})',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+
+          if (_builtinGroupsError != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                '拉取失败：$_builtinGroupsError（可重试或切换自定义 RSS）',
+                style: theme.textTheme.labelSmall?.copyWith(color: cs.error),
+              ),
+            ),
+
+          if (_discoveringGroups && groups.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 28),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (groups.isEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                '蜜柑计划与 AnimeGarden 暂未找到可用字幕组，可点击右上角「自定义 RSS」手动粘贴订阅链接。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
                 ),
               ),
-              const SizedBox(height: 16),
-              FilledButton.tonalIcon(
-                onPressed: () async {
-                  final ok = await showAniRssConfigDialog(context);
-                  if (ok == true && mounted) {
-                    unawaited(_loadAniRssGroups());
-                  }
-                },
-                icon: const Icon(Icons.tune_rounded, size: 18),
-                label: const Text('立即配置 Ani-RSS'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    if (_loadingGroups) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (_groupsError != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '拉取蜜柑字幕组失败：$_groupsError',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(color: cs.error),
-              ),
-              const SizedBox(height: 12),
-              FilledButton.tonalIcon(
-                onPressed: _loadAniRssGroups,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('重试'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-    final groups = _groups ?? const [];
-    if (groups.isEmpty) {
-      return Center(
-        child: Text(
-          '蜜柑计划与 AnimeGarden 暂未找到该番剧的字幕组 RSS',
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: cs.onSurfaceVariant,
-          ),
-        ),
-      );
-    }
-
-    return ListView.separated(
-      padding: const EdgeInsets.all(14),
-      itemCount: groups.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 8),
-      itemBuilder: (context, i) {
-        final g = groups[i];
-        final selected = _selectedGroup?.rss == g.rss;
-        return Material(
-          color: selected
-              ? cs.primaryContainer.withValues(alpha: 0.4)
-              : cs.surfaceContainerLow,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: BorderSide(
-              color: selected
-                  ? cs.primary.withValues(alpha: 0.6)
-                  : cs.outlineVariant.withValues(alpha: 0.3),
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: () => setState(() {
-              _selectedGroup = g;
-              _subscribeStatus = null;
-              _subscribeDone = false;
-            }),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              child: Row(
-                children: [
-                  Icon(
-                    selected
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_off,
-                    color: selected ? cs.primary : cs.onSurfaceVariant,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          g.name,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            fontWeight: FontWeight.w600,
+            )
+          else
+            Column(
+              children: [
+                for (var i = 0; i < groups.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 8),
+                  Builder(
+                    builder: (_) {
+                      final g = groups[i];
+                      final selected = _selectedFeed?.subgroupId == g.subgroupId;
+                      final metaTags = <String>[
+                        if (g.updateDate.isNotEmpty) '更新 ${g.updateDate}',
+                        '${g.items.length} 条',
+                        if (g.singleCount > 0 && g.collectionCount > 0)
+                          '${g.singleCount}单集/${g.collectionCount}合集'
+                        else if (g.collectionCount > 0 && g.singleCount == 0)
+                          '全为合集',
+                        ...g.resolutions.take(2),
+                      ];
+                      return Material(
+                        color: selected
+                            ? cs.primaryContainer.withValues(alpha: 0.42)
+                            : cs.surfaceContainerLow,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(
+                            color: selected
+                                ? cs.primary.withValues(alpha: 0.65)
+                                : cs.outlineVariant.withValues(alpha: 0.35),
                           ),
                         ),
-                        if (g.updateDay.isNotEmpty || g.items.isNotEmpty) ...[
-                          const SizedBox(height: 3),
-                          Text(
-                            [
-                              if (g.updateDay.isNotEmpty) g.updateDay,
-                              if (g.items.isNotEmpty)
-                                '最新 ${g.items.length} 条 · ${g.items.first.size}',
-                            ].where((s) => s.isNotEmpty).join(' · '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: cs.onSurfaceVariant,
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => setState(() {
+                            _selectedFeed = g;
+                            _manualIncludedHashes.clear();
+                            _manualExcludedHashes.clear();
+                            _selectedSubgroup = g.subgroupId == 'all'
+                                ? ''
+                                : g.subgroupName;
+                          }),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  selected
+                                      ? Icons.radio_button_checked
+                                      : Icons.radio_button_off,
+                                  size: 18,
+                                  color: selected
+                                      ? cs.primary
+                                      : cs.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        g.subgroupName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        metaTags.join(' · '),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.labelSmall
+                                            ?.copyWith(
+                                              color: cs.onSurfaceVariant,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ],
-                      ],
-                    ),
+                        ),
+                      );
+                    },
                   ),
                 ],
+              ],
+            ),
+          const SizedBox(height: 12),
+        ],
+
+        // Collapsible / cleanly spaced rule section
+        Theme(
+          data: theme.copyWith(dividerColor: Colors.transparent),
+          child: ExpansionTile(
+            tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+            childrenPadding: const EdgeInsets.only(top: 6, bottom: 4),
+            initiallyExpanded: true,
+            title: Text(
+              '过滤与命名规则',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
               ),
             ),
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '字幕语言',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final mode in AutoChaseSubtitleMode.values)
+                          ChoiceChip(
+                            label: Text(mode.label),
+                            selected: _subtitleMode == mode,
+                            showCheckmark: false,
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (_) => setState(() {
+                              _subtitleMode = mode;
+                              _manualIncludedHashes.clear();
+                              _manualExcludedHashes.clear();
+                            }),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FilterChip(
+                  label: const Text('仅单集（跳过合集）'),
+                  selected: _singleEpisodeOnly,
+                  onSelected: (v) => setState(() => _singleEpisodeOnly = v),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Text(
+                    '画质偏好：',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  for (final (val, label) in [
+                    ('', '不限'),
+                    ('1080p', '1080p'),
+                    ('2160p', '2160p'),
+                  ]) ...[
+                    ChoiceChip(
+                      label: Text(label),
+                      selected: _preferredResolution == val,
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) =>
+                          setState(() => _preferredResolution = val),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Wrap(
+                  spacing: 14,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('季数：', style: theme.textTheme.bodySmall),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _season > 1
+                              ? () => setState(() => _season--)
+                              : null,
+                          icon: const Icon(
+                            Icons.remove_circle_outline,
+                            size: 18,
+                          ),
+                        ),
+                        Text(
+                          '第 $_season 季',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: cs.primary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _season < 99
+                              ? () => setState(() => _season++)
+                              : null,
+                          icon: const Icon(Icons.add_circle_outline, size: 18),
+                        ),
+                      ],
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('集数偏移：', style: theme.textTheme.bodySmall),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _episodeOffset > -100
+                              ? () => setState(() => _episodeOffset--)
+                              : null,
+                          icon: const Icon(
+                            Icons.remove_circle_outline,
+                            size: 18,
+                          ),
+                        ),
+                        Text(
+                          _episodeOffset >= 0
+                              ? '+$_episodeOffset'
+                              : '$_episodeOffset',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _episodeOffset < 100
+                              ? () => setState(() => _episodeOffset++)
+                              : null,
+                          icon: const Icon(Icons.add_circle_outline, size: 18),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _startAfterCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: '跳过前 N 集（已看/已入库起始集）',
+                  helperText: '仅追更大于此集数的新剧集，0 表示从第 1 集起追',
+                  floatingLabelBehavior: FloatingLabelBehavior.always,
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _includeKwCtrl,
+                decoration: const InputDecoration(
+                  labelText: '必须包含关键词（逗号分隔，可留空）',
+                  hintText: '例如：简日, WEB-DL',
+                  floatingLabelBehavior: FloatingLabelBehavior.always,
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _excludeKwCtrl,
+                decoration: const InputDecoration(
+                  labelText: '排除关键词（逗号分隔，可留空）',
+                  hintText: '例如：720p, raw, BIG5',
+                  floatingLabelBehavior: FloatingLabelBehavior.always,
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
           ),
-        );
-      },
+        ),
+      ],
+    );
+
+    if (shrinkWrap) {
+      return Padding(padding: const EdgeInsets.all(14), child: content);
+    }
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(14),
+      child: content,
     );
   }
 
-  Widget _buildSummaryPane(BuildContext context) {
+  Widget _buildBuiltinSummaryPane(
+    BuildContext context, {
+    bool shrinkWrap = false,
+  }) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final group = _selectedGroup;
+    final offlineCfg = _offlineSettings.config;
+    final channelReady = offlineCfg.isActiveChannelConfigured;
+    final existing =
+        widget.existingBuiltinSub ??
+        _autoChase.findBySubject(
+          subjectId: widget.subjectId,
+          title: widget.animeTitle,
+        );
+    final draftSub = _buildDraftSubscription(existing);
+    final targetDir = MagnetOfflineOrganizer.instance.computeTargetFolder(
+      config: offlineCfg,
+      animeTitle: widget.animeTitle,
+      originalTitle: widget.originalTitle,
+      airDate: widget.airDate,
+      mediaKind: OfflineMediaKind.tv,
+      totalEps: widget.totalEps,
+      season: _season,
+      subgroup: draftSub.subgroup,
+      resolution: _preferredResolution,
+    );
+
+    final rawItems = _useCustomRss
+        ? _customRssItems
+        : (_selectedFeed?.items ?? const <MagnetSearchItem>[]);
+    final previews = evaluateAutoChasePreview(
+      sub: draftSub,
+      items: rawItems,
+    );
+    final hitCount = previews.where((p) => p.willDownload).length;
+    final checkedCount = previews.where(_isPreviewChecked).length;
+    final skipCount = previews.length - hitCount;
+    final onlyCollectionsBlocked =
+        _singleEpisodeOnly &&
+        rawItems.isNotEmpty &&
+        rawItems.every((i) => i.isCollection);
+
+    final previewList = previews.isEmpty
+        ? Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: Center(
+              child: Text(
+                _discoveringGroups || _testingCustomRss
+                    ? '正在读取字幕组种子列表...'
+                    : '暂无可预览的种子条目',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ),
+          )
+        : ListView.separated(
+            shrinkWrap: shrinkWrap,
+            physics: shrinkWrap
+                ? const NeverScrollableScrollPhysics()
+                : const AlwaysScrollableScrollPhysics(),
+            itemCount: previews.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 8),
+            itemBuilder: (context, idx) {
+              final pv = previews[idx];
+              final it = pv.item;
+              final h = it.infoHash.trim().toLowerCase();
+              final checked = _isPreviewChecked(pv);
+              final epTag = it.isCollection
+                  ? '合集'
+                  : (pv.parsedEpisode != null
+                        ? '第 ${pv.parsedEpisode!.toString().padLeft(2, '0')} 集'
+                        : '未识别');
+              final metaParts = <String>[
+                epTag,
+                if (it.resolution.isNotEmpty) it.resolution,
+                if (it.subtitleHint.isNotEmpty) it.subtitleHint,
+                if (it.sizeLabel.isNotEmpty) it.sizeLabel,
+                if (it.publishedAt != null) _formatPreviewDate(it.publishedAt),
+              ];
+              final badgeLabel = checked
+                  ? (pv.willDownload ? '已勾选 · 将立即下载' : '手动勾选 · 将下载')
+                  : (pv.willDownload ? '已取消勾选 · 保存后跳过' : pv.statusLabel);
+
+              void toggleCheck() {
+                setState(() {
+                  if (checked) {
+                    _manualIncludedHashes.remove(h);
+                    _manualExcludedHashes.add(h);
+                  } else {
+                    _manualExcludedHashes.remove(h);
+                    _manualIncludedHashes.add(h);
+                  }
+                });
+              }
+
+              return Material(
+                color: checked
+                    ? cs.primaryContainer.withValues(alpha: 0.25)
+                    : cs.surfaceContainerLow,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(
+                    color: checked
+                        ? cs.primary.withValues(alpha: 0.55)
+                        : cs.outlineVariant.withValues(alpha: 0.3),
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: toggleCheck,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 8, 10, 8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Checkbox(
+                          value: checked,
+                          visualDensity: VisualDensity.compact,
+                          onChanged: (_) => toggleCheck(),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                it.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontWeight: checked
+                                      ? FontWeight.w600
+                                      : FontWeight.normal,
+                                  color: checked
+                                      ? cs.onSurface
+                                      : cs.onSurfaceVariant,
+                                ),
+                              ),
+                              const SizedBox(height: 5),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: checked
+                                          ? Colors.green.withValues(alpha: 0.16)
+                                          : cs.surfaceContainerHighest,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      badgeLabel,
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(
+                                            color: checked
+                                                ? Colors.green.shade700
+                                                : cs.onSurfaceVariant,
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 10.5,
+                                          ),
+                                    ),
+                                  ),
+                                  Text(
+                                    metaParts.join(' · '),
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          );
 
     return Padding(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '订阅推送预览',
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          const SizedBox(height: 10),
+          // Summary card
           Container(
-            padding: const EdgeInsets.all(12),
+            padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
               color: cs.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  '路由器地址：${_aniRss.config.isConfigured ? _aniRss.config.normalizedBaseUrl : '未配置'}',
-                  style: theme.textTheme.bodySmall,
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '所选字幕组：${group?.name ?? '请在左侧选择'}',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: group != null ? cs.primary : cs.onSurfaceVariant,
-                    fontWeight: group != null ? FontWeight.w600 : FontWeight.normal,
-                  ),
-                ),
-                if (group != null) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    'RSS 来源：${group.sourceLabel}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '通道：${offlineCfg.channelLabel}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: channelReady ? cs.primary : cs.error,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
-                  ),
-                ],
-                const SizedBox(height: 6),
+                    if (!channelReady)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
+                        onPressed: () async {
+                          await Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const MagnetOfflineSettingsPage(
+                                embedded: false,
+                              ),
+                            ),
+                          );
+                          await _offlineSettings.load(force: true);
+                          if (mounted) {
+                            setState(() {
+                              _checkImmediately = _offlineSettings
+                                  .config
+                                  .isActiveChannelConfigured;
+                            });
+                          }
+                        },
+                        child: const Text('去配置'),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 3),
                 Text(
-                  '提交后将由路由器 Ani-RSS 托管自动追更，按其自身设置完成下载与整理。',
+                  '目标：$targetDir',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: cs.onSurfaceVariant,
                   ),
                 ),
+                if (draftSub.rssUrl.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'RSS：${draftSub.rssUrl}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(
+                          minWidth: 26,
+                          minHeight: 26,
+                        ),
+                        padding: EdgeInsets.zero,
+                        tooltip: '复制 RSS 地址',
+                        icon: const Icon(Icons.copy_rounded, size: 14),
+                        onPressed: () {
+                          Clipboard.setData(
+                            ClipboardData(text: draftSub.rssUrl),
+                          );
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已复制 RSS 地址')),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 6),
+                Text(
+                  '共 ${previews.length} 条 · 规则命中 $hitCount 项 · 已选 $checkedCount 项 · 跳过 $skipCount 项',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: cs.primary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (previews.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () => setState(() {
+                          _manualIncludedHashes.clear();
+                          _manualExcludedHashes.clear();
+                        }),
+                        icon: const Icon(Icons.done_all_rounded, size: 14),
+                        label: const Text(
+                          '全选命中',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () => setState(() {
+                          _manualIncludedHashes.clear();
+                          _manualExcludedHashes
+                            ..clear()
+                            ..addAll(
+                              previews.map(
+                                (p) => p.item.infoHash.trim().toLowerCase(),
+                              ),
+                            );
+                        }),
+                        icon: const Icon(Icons.fast_forward_rounded, size: 14),
+                        label: const Text(
+                          '仅追后续（清空旧集）',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
-          if (_subscribeStatus != null) ...[
-            const SizedBox(height: 12),
+
+          if (onlyCollectionsBlocked) ...[
+            const SizedBox(height: 8),
             Container(
-              padding: const EdgeInsets.all(10),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: _subscribeDone
-                    ? cs.primaryContainer.withValues(alpha: 0.5)
-                    : cs.errorContainer.withValues(alpha: 0.5),
+                color: cs.tertiaryContainer.withValues(alpha: 0.7),
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: Text(
-                _subscribeStatus!,
-                style: theme.textTheme.bodySmall,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '该字幕组当前仅有合集资源，已按「仅单集」规则跳过',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: cs.onTertiaryContainer,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    onPressed: () =>
+                        setState(() => _singleEpisodeOnly = false),
+                    child: const Text('允许合集'),
+                  ),
+                ],
               ),
             ),
           ],
-          const Spacer(),
+
+          const SizedBox(height: 8),
+          if (shrinkWrap) previewList else Expanded(child: previewList),
+
+          const SizedBox(height: 6),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.leading,
+            dense: true,
+            title: const Text('保存后立即检查一次并下载新剧集'),
+            value: _checkImmediately && channelReady,
+            onChanged: channelReady
+                ? (v) => setState(() => _checkImmediately = v ?? false)
+                : null,
+          ),
+          if (_builtinStatus != null) ...[
+            const SizedBox(height: 4),
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: _builtinDone
+                    ? cs.primaryContainer.withValues(alpha: 0.5)
+                    : cs.secondaryContainer.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(_builtinStatus!, style: theme.textTheme.bodySmall),
+            ),
+          ],
+          const SizedBox(height: 8),
           FilledButton.icon(
-            onPressed: (_subscribing || group == null)
-                ? null
-                : _subscribeSelectedGroup,
-            icon: _subscribing
+            onPressed: _savingBuiltin ? null : _saveBuiltin,
+            icon: _savingBuiltin
                 ? const SizedBox(
                     width: 16,
                     height: 16,
@@ -2168,12 +3219,8 @@ class _AniRssSubscribeDialogState extends State<_AniRssSubscribeDialog> {
                       color: Colors.white,
                     ),
                   )
-                : MikanIcon(
-                    size: 18,
-                    color: cs.onPrimary,
-                    filled: true,
-                  ),
-            label: Text(_subscribeDone ? '已推送至 Ani-RSS' : '一键推送追更'),
+                : const Icon(Icons.auto_awesome_rounded, size: 18),
+            label: Text(existing != null ? '更新追更规则' : '保存自动追番'),
           ),
         ],
       ),

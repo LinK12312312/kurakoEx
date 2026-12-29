@@ -4,10 +4,10 @@ import 'dart:io';
 
 import '../rust/models.dart';
 import '../state/providers.dart';
-import 'cloud_offline_client.dart';
 import 'magnet_offline_settings.dart';
+import 'native_115_client.dart';
 
-enum DeletionSourceKind { webdav, local, unsupported }
+enum DeletionSourceKind { cloud115, webdav, local, unsupported }
 
 class AnimeDeletionTarget {
   const AnimeDeletionTarget({
@@ -129,6 +129,12 @@ AnimeDeletionPlan resolveAnimeDeletionPlan({
   void addProtected(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return;
+    if (trimmed.toLowerCase().startsWith('cloud115://')) {
+      final parsed = parseCloud115Uri(trimmed);
+      protectedPaths.add(parsed.cloudPath);
+      protectedPaths.add(_stripFirstSegment(parsed.cloudPath));
+      return;
+    }
     final uri = Uri.tryParse(trimmed);
     if (uri != null &&
         uri.host.isNotEmpty &&
@@ -150,16 +156,45 @@ AnimeDeletionPlan resolveAnimeDeletionPlan({
     addProtected(f.path);
   }
   if (offlineConfig != null) {
-    addProtected(offlineConfig.cd2TargetRootPath);
-    addProtected(offlineConfig.openListTargetRootPath);
+    addProtected(offlineConfig.native115TargetRootPath);
+    addProtected(offlineConfig.native115StagingPath);
     addProtected(offlineConfig.ovaRootPath);
-    addProtected(offlineConfig.cd2StagingPath);
-    addProtected(offlineConfig.openListStagingPath);
   }
 
   final grouped = <String, ({DeletionSourceKind kind, String raw, String display, int count})>{};
 
   for (final ep in episodes) {
+    if (ep.sourceType == 'cloud115') {
+      final parsed = parseCloud115Uri(ep.filePath);
+      final idx = parsed.cloudPath.lastIndexOf('/');
+      final parentPath = idx <= 0 ? '/' : parsed.cloudPath.substring(0, idx);
+      final normParent = _normalizeSlashPath(parentPath);
+      final segCount = normParent.split('/').where((s) => s.isNotEmpty).length;
+      if (normParent == '/' || segCount < 2) {
+        return const AnimeDeletionPlan(
+          targets: [],
+          blockedReason: '检测到剧集位于 115 媒体库根目录中，为防止误删整个媒体库，已禁止删除该目录',
+        );
+      }
+      for (final prot in protectedPaths) {
+        if (prot == '/' || prot.isEmpty) continue;
+        if (_isSameOrAncestorPath(normParent, prot)) {
+          return const AnimeDeletionPlan(
+            targets: [],
+            blockedReason: '检测到剧集位于媒体库根目录中，为防止误删整个媒体库，已禁止删除该目录',
+          );
+        }
+      }
+      final key = 'cloud115:$normParent';
+      final prev = grouped[key];
+      grouped[key] = (
+        kind: DeletionSourceKind.cloud115,
+        raw: normParent,
+        display: normParent,
+        count: (prev?.count ?? 0) + 1,
+      );
+      continue;
+    }
     if (ep.sourceType == 'webdav') {
       final normalizedRaw = ep.filePath.replaceFirstMapped(
         RegExp(r'^webdav(s?)://', caseSensitive: false),
@@ -276,57 +311,6 @@ AnimeDeletionPlan resolveAnimeDeletionPlan({
   );
 }
 
-/// Maps a decoded WebDAV path (e.g. `/dav/动画区/追番库/TV版/番名`) to ordered
-/// unique CloudDrive2 cloud path candidates (e.g. `/115open/动画区/追番库/TV版/番名`).
-List<String> mapWebDavPathToCd2Candidates(
-  String decodedWebDavPath, {
-  required MagnetOfflineConfig config,
-  required List<String> cd2RootMounts,
-}) {
-  final relPath = _stripLeadingDavPrefix(decodedWebDavPath);
-  final seen = <String>{};
-  final out = <String>[];
-
-  void add(String candidate) {
-    final norm = MagnetOfflineConfig.normalizeCloudPath(candidate);
-    if (norm != '/' && seen.add(norm)) {
-      out.add(norm);
-    }
-  }
-
-  final mounts = <String>{};
-  for (final m in cd2RootMounts) {
-    final norm = _normalizeSlashPath(m);
-    if (norm != '/') mounts.add(norm);
-  }
-  for (final configured in [
-    config.cd2TargetRootPath,
-    config.ovaRootPath,
-    config.cd2StagingPath,
-  ]) {
-    final segs = _normalizeSlashPath(configured)
-        .split('/')
-        .where((s) => s.isNotEmpty)
-        .toList();
-    if (segs.isNotEmpty) {
-      mounts.add('/${segs.first}');
-    }
-  }
-
-  for (final m in mounts) {
-    if (relPath == m || relPath.startsWith('$m/')) {
-      add(relPath);
-    }
-  }
-  for (final m in mounts) {
-    if (!(relPath == m || relPath.startsWith('$m/'))) {
-      add('$m$relPath');
-    }
-  }
-  add(relPath);
-  return out;
-}
-
 class LibraryFolderDeleter {
   LibraryFolderDeleter._();
 
@@ -359,23 +343,40 @@ class LibraryFolderDeleter {
       ...historyCreds,
     ];
 
-    CloudDrive2Client? cd2Client;
-    List<String>? cachedCd2Mounts;
-    String? cd2Origin;
-    if (cfg.channel == OfflineChannel.cd2 && cfg.isActiveChannelConfigured) {
-      cd2Origin = _originOf(cfg.cd2BaseUrl);
-      cd2Client = CloudDrive2Client(
-        baseUrl: cfg.cd2BaseUrl,
-        authMode: cfg.cd2AuthMode,
-        username: cfg.cd2Username,
-        password: cfg.cd2Password,
-        apiToken: cfg.cd2Token,
-      );
+    Native115Client? native115Client;
+    if (hasRequired115CookieKeys(cfg.native115Cookie)) {
+      native115Client = Native115Client(cookie: cfg.native115Cookie);
     }
 
     final methodsUsed = <String>{};
 
     for (final target in plan.targets) {
+      if (target.kind == DeletionSourceKind.cloud115) {
+        if (native115Client == null) {
+          throw StateError('尚未登录 115 网盘，无法删除 115 目录');
+        }
+        await native115Client.deleteFiles([target.rawTarget]);
+        final idx = target.rawTarget.lastIndexOf('/');
+        final parent = idx <= 0 ? '/' : target.rawTarget.substring(0, idx);
+        final name = idx < 0
+            ? target.rawTarget
+            : target.rawTarget.substring(idx + 1);
+        if (isSeasonSubfolderName(name) &&
+            canDeleteEmptyParentFolder(parent, plan.protectedPaths)) {
+          try {
+            final remaining = await native115Client.listFiles(
+              parent,
+              forceRefresh: true,
+            );
+            if (remaining.isEmpty) {
+              await native115Client.deleteFiles([parent]);
+            }
+          } catch (_) {}
+        }
+        methodsUsed.add('115 直连');
+        continue;
+      }
+
       if (target.kind == DeletionSourceKind.local) {
         final dir = Directory(target.rawTarget);
         if (await dir.exists()) {
@@ -399,66 +400,64 @@ class LibraryFolderDeleter {
       }
 
       if (target.kind == DeletionSourceKind.webdav) {
-        var deletedViaCd2 = false;
+        var deletedViaFastCloud = false;
         final targetOrigin = _originOf(target.rawTarget);
-        if (cd2Client != null &&
-            cd2Origin != null &&
-            targetOrigin != null &&
-            cd2Origin == targetOrigin) {
-          try {
-            if (cachedCd2Mounts == null) {
-              final rootEntries = await cd2Client.listFiles('/');
-              cachedCd2Mounts = rootEntries
-                  .where((e) => e.isDirectory)
-                  .map((e) => e.fullPath)
-                  .toList();
+
+        // Fast path: 115 direct single-call folder deletion (`rb/delete`).
+        if (native115Client != null) {
+          final candidates = <String>[];
+          final seenCand = <String>{};
+          void addCand(String raw) {
+            final norm = MagnetOfflineConfig.normalizeCloudPath(raw);
+            if (norm != '/' && seenCand.add(norm)) candidates.add(norm);
+          }
+
+          final strippedDav = _stripLeadingDavPrefix(target.displayPath);
+          addCand(strippedDav);
+          final segs = strippedDav
+              .split('/')
+              .where((s) => s.isNotEmpty)
+              .toList();
+          if (segs.length >= 2) {
+            final firstLower = segs.first.toLowerCase();
+            if (firstLower == '115' ||
+                firstLower == '115open' ||
+                firstLower == '115cloud' ||
+                firstLower == '115网盘') {
+              addCand('/${segs.sublist(1).join('/')}');
             }
-            final candidates = mapWebDavPathToCd2Candidates(
-              target.displayPath,
-              config: cfg,
-              cd2RootMounts: cachedCd2Mounts,
-            );
-            for (final cand in candidates) {
-              final idx = cand.lastIndexOf('/');
-              final parent = idx <= 0 ? '/' : cand.substring(0, idx);
-              final name = idx < 0 ? cand : cand.substring(idx + 1);
-              try {
-                final siblings = await cd2Client.listFiles(
-                  parent,
-                  forceRefresh: true,
-                );
-                final exists = siblings.any(
-                  (e) => e.isDirectory && e.name == name,
-                );
-                if (exists) {
-                  await cd2Client.deleteFiles([cand]);
-                  await Future<void>.delayed(const Duration(milliseconds: 300));
-                  if (isSeasonSubfolderName(name) &&
-                      canDeleteEmptyParentFolder(parent, plan.protectedPaths)) {
-                    try {
-                      final remaining = await cd2Client.listFiles(
-                        parent,
-                        forceRefresh: true,
-                      );
-                      if (remaining.isEmpty) {
-                        await cd2Client.deleteFiles([parent]);
-                      }
-                    } catch (_) {}
-                  }
-                  deletedViaCd2 = true;
-                  methodsUsed.add('CD2');
-                  break;
+          }
+          for (final cand in candidates) {
+            try {
+              final cid = await native115Client.resolveDirCid(cand);
+              if (cid != null && cid.isNotEmpty && cid != '0') {
+                await native115Client.deleteFiles([cand]);
+                final idx = cand.lastIndexOf('/');
+                final parent = idx <= 0 ? '/' : cand.substring(0, idx);
+                final name = idx < 0 ? cand : cand.substring(idx + 1);
+                if (isSeasonSubfolderName(name) &&
+                    canDeleteEmptyParentFolder(parent, plan.protectedPaths)) {
+                  try {
+                    final remaining = await native115Client.listFiles(
+                      parent,
+                      forceRefresh: true,
+                    );
+                    if (remaining.isEmpty) {
+                      await native115Client.deleteFiles([parent]);
+                    }
+                  } catch (_) {}
                 }
-              } catch (_) {
-                // Try next candidate mount prefix.
+                deletedViaFastCloud = true;
+                methodsUsed.add('115 直连');
+                break;
               }
+            } catch (_) {
+              // Try next candidate or fall back cleanly.
             }
-          } catch (_) {
-            // Fall back to WebDAV DELETE below.
           }
         }
 
-        if (!deletedViaCd2) {
+        if (!deletedViaFastCloud) {
           WebDavCredentials? matchingCred;
           for (final c in allCreds) {
             if (_originOf(c.baseUrl) == targetOrigin) {

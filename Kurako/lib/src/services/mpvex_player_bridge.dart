@@ -12,7 +12,10 @@ import '../rust/models.dart';
 import '../state/providers.dart';
 import '../state/watch_providers.dart';
 import 'download_storage.dart';
+import 'magnet_offline_settings.dart';
 import 'media_source.dart';
+import 'native_115_client.dart';
+import 'native_115_stream_proxy.dart';
 import 'subtitle_matcher.dart';
 import 'watch_recorder.dart';
 
@@ -52,6 +55,7 @@ class MpvexPlayerBridge {
   List<Episode> _episodes = const [];
   Directory? _subtitleCacheDir;
   final Set<String> _activeProxyUrls = <String>{};
+  final Set<String> _activeCloud115ProxyUrls = <String>{};
   final WatchRecorder _watchRecorder = WatchRecorder(queue: watchWriteQueue);
   String? _activeWatchMediaKey;
   Completer<void>? _sessionCompleter;
@@ -321,6 +325,11 @@ class MpvexPlayerBridge {
       _activeProxyUrls.add(proxyUrl);
       return proxyUrl;
     }
+    if (ep.sourceType == 'cloud115') {
+      final handle = await Cloud115MediaSource().resolvePlayable(ep);
+      _activeCloud115ProxyUrls.add(handle.uri);
+      return handle.uri;
+    }
     // SAF content:// URIs MUST be handed directly to mpvex (let PlayerActivity openContentFd).
     return ep.filePath;
   }
@@ -379,6 +388,38 @@ class MpvexPlayerBridge {
         }
         final fallback = await MediaSource.forEpisode(ep).listSubtitles(ep);
         return (subtitles: fallback, videoCount: 0);
+      }
+
+      if (ep.sourceType == 'cloud115') {
+        final cfg = await MagnetOfflineSettingsService.instance.load();
+        final cookie = normalize115Cookie(cfg.native115Cookie);
+        if (!hasRequired115CookieKeys(cookie)) {
+          return (subtitles: const <SubtitleCandidate>[], videoCount: 0);
+        }
+        final parsed = parseCloud115Uri(ep.filePath);
+        final idx = parsed.cloudPath.lastIndexOf('/');
+        final parent = idx <= 0 ? '/' : parsed.cloudPath.substring(0, idx);
+        final entries = await Native115Client(cookie: cookie).listFiles(parent);
+        final subs = <SubtitleCandidate>[];
+        var videoCount = 0;
+        for (final entry in entries) {
+          if (entry.isDirectory) continue;
+          if (_isVideoFileName(entry.name)) videoCount += 1;
+          if (entry.name == ep.fileName ||
+              entry.pickCode.isEmpty ||
+              !isSubtitleFileName(entry.name)) {
+            continue;
+          }
+          final uri = await Native115StreamProxy.instance.registerPlayable(
+            pickCode: entry.pickCode,
+            fileName: entry.name,
+            cookie: cookie,
+            prewarm: false,
+          );
+          _activeCloud115ProxyUrls.add(uri);
+          subs.add(SubtitleCandidate(fileName: entry.name, uri: uri));
+        }
+        return (subtitles: subs, videoCount: videoCount);
       }
 
       if (ep.sourceType == 'saf' || ep.filePath.startsWith('content://')) {
@@ -600,6 +641,12 @@ class MpvexPlayerBridge {
       } catch (_) {}
     }
 
+    final c115Urls = List<String>.from(_activeCloud115ProxyUrls);
+    _activeCloud115ProxyUrls.clear();
+    for (final url in c115Urls) {
+      Native115StreamProxy.instance.unregisterPlayable(url);
+    }
+
     final dir = _subtitleCacheDir;
     _subtitleCacheDir = null;
     if (dir != null) {
@@ -626,6 +673,7 @@ class MpvexPlayerBridge {
     return switch (ep.sourceType) {
       'smb' => 'SMB',
       'webdav' => 'WebDAV',
+      'cloud115' => '115 直连',
       'saf' => 'SAF',
       _ => '本地',
     };
