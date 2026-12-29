@@ -271,6 +271,7 @@ object KurakoMpvexMethodChannel {
                             context = activity,
                             savePosition = call.argument<Boolean>("savePosition"),
                             autoplayNext = call.argument<Boolean>("autoplayNext"),
+                            streamDiskCacheMb = (call.argument<Number>("streamDiskCacheMb"))?.toInt(),
                         )
                         result.success(null)
                     }
@@ -394,6 +395,15 @@ object KurakoMpvexMethodChannel {
             val fileName = entry["fileName"] as? String ?: return@mapNotNull null
             KurakoDirectorySubtitle(uri = uri, fileName = fileName)
         }.orEmpty()
+        val httpHeaders = (map["httpHeaders"] as? Map<*, *>)
+            ?.entries
+            ?.mapNotNull { (k, v) ->
+                val key = k?.toString()?.trim().orEmpty()
+                val value = v?.toString()?.trim().orEmpty()
+                if (key.isNotEmpty() && value.isNotEmpty()) key to value else null
+            }
+            ?.toMap()
+            .orEmpty()
         return KurakoResolvedEpisode(
             episodeId = (map["episodeId"] as? Number)?.toLong() ?: 0L,
             episodeNo = (map["episodeNo"] as? Number)?.toDouble() ?: 0.0,
@@ -406,6 +416,7 @@ object KurakoMpvexMethodChannel {
             resumePositionMs = (map["resumePositionMs"] as? Number)?.toLong() ?: 0L,
             subtitles = subs,
             directorySubtitles = dirSubs,
+            httpHeaders = httpHeaders,
         )
     }
 

@@ -576,10 +576,12 @@ class _MagnetOfflineSettingsPageState
       return;
     }
     Native115Client.clearAllCaches();
+    final detectedAppType = detect115AppTypeFromCookie(norm);
     await _saveImmediate(
       override: _collectDraft().copyWith(
         native115Cookie: norm,
         native115UserName: userName,
+        native115AppType: detectedAppType?.id ?? _draft.native115AppType,
       ),
     );
     if (!mounted) return;
@@ -685,6 +687,8 @@ class _MagnetOfflineSettingsPageState
     final cs = theme.colorScheme;
     final has115Cookie = hasRequired115CookieKeys(_draft.native115Cookie);
     final appType = Native115AppType.fromId(_draft.native115AppType);
+    final terminalLabel =
+        extract115TerminalLabel(_draft.native115Cookie) ?? appType.label;
     final display115Name = _draft.native115UserName.trim().isNotEmpty
         ? _draft.native115UserName.trim()
         : extract115UidFromCookie(_draft.native115Cookie);
@@ -723,7 +727,7 @@ class _MagnetOfflineSettingsPageState
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                appType.label,
+                                terminalLabel,
                                 style: theme.textTheme.bodySmall?.copyWith(
                                   color: cs.onSurfaceVariant,
                                 ),

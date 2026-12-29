@@ -604,6 +604,163 @@ class Cloud115MediaSource extends MediaSource {
     return File(p.join(dir.path, 'cloud115_scan_cache_v1.json'));
   }
 
+  static Future<File> _subtitleCacheFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File(p.join(dir.path, 'cloud115_dir_subs_v1.json'));
+  }
+
+  static const Duration _subtitleCacheTtl = Duration(hours: 24);
+  static const Set<String> _kSubtitleExts = {
+    'ass',
+    'ssa',
+    'srt',
+    'vtt',
+    'sub',
+    'sup',
+    'idx',
+    'smi',
+    'lrc',
+  };
+
+  static bool _isSubtitleFile(String name) {
+    final dot = name.lastIndexOf('.');
+    if (dot < 0 || dot + 1 >= name.length) return false;
+    return _kSubtitleExts.contains(name.substring(dot + 1).toLowerCase());
+  }
+
+  /// Reads cached same-directory subtitle entries for a 115 directory so
+  /// playback startup does not block on `files/getid` + `listFiles`.
+  static Future<
+    ({int videoCount, List<({String name, String pickCode})> subtitles})?
+  >
+  loadCachedDirSubtitles(String ownerUid, String dirPath) async {
+    if (ownerUid.isEmpty) return null;
+    try {
+      final file = await _subtitleCacheFile();
+      if (!await file.exists()) return null;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map<String, dynamic>) return null;
+      if ((decoded['owner_uid'] ?? '').toString() != ownerUid) return null;
+      final dirs = decoded['dirs'];
+      if (dirs is! Map) return null;
+      final norm = MagnetOfflineConfig.normalizeCloudPath(dirPath);
+      final raw = dirs[norm];
+      if (raw is! Map) return null;
+      final savedMs = (raw['saved_at'] as num?)?.toInt() ?? 0;
+      if (savedMs <= 0 ||
+          DateTime.now().millisecondsSinceEpoch - savedMs >
+              _subtitleCacheTtl.inMilliseconds) {
+        return null;
+      }
+      final videoCount = (raw['video_count'] as num?)?.toInt() ?? 0;
+      final rawSubs = raw['subtitles'] as List? ?? const [];
+      final subs = <({String name, String pickCode})>[];
+      for (final s in rawSubs) {
+        if (s is! Map) continue;
+        final name = (s['name'] ?? '').toString();
+        final pc = (s['pick_code'] ?? '').toString();
+        if (name.isNotEmpty && pc.isNotEmpty) {
+          subs.add((name: name, pickCode: pc));
+        }
+      }
+      return (videoCount: videoCount, subtitles: subs);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Persists same-directory subtitle entries for one or more 115 directories.
+  static Future<void> saveCachedDirSubtitles(
+    String ownerUid,
+    Map<
+      String,
+      ({int videoCount, List<({String name, String pickCode})> subtitles})
+    >
+    updates,
+  ) async {
+    if (ownerUid.isEmpty || updates.isEmpty) return;
+    try {
+      final file = await _subtitleCacheFile();
+      await file.parent.create(recursive: true);
+      final existingDirs = <String, dynamic>{};
+      if (await file.exists()) {
+        final decoded = jsonDecode(await file.readAsString());
+        if (decoded is Map<String, dynamic> &&
+            (decoded['owner_uid'] ?? '').toString() == ownerUid &&
+            decoded['dirs'] is Map) {
+          existingDirs.addAll((decoded['dirs'] as Map).cast<String, dynamic>());
+        }
+      }
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      for (final entry in updates.entries) {
+        final norm = MagnetOfflineConfig.normalizeCloudPath(entry.key);
+        existingDirs[norm] = {
+          'saved_at': nowMs,
+          'video_count': entry.value.videoCount,
+          'subtitles': [
+            for (final s in entry.value.subtitles)
+              {'name': s.name, 'pick_code': s.pickCode},
+          ],
+        };
+      }
+      await file.writeAsString(
+        jsonEncode({'owner_uid': ownerUid, 'dirs': existingDirs}),
+        flush: false,
+      );
+    } catch (_) {}
+  }
+
+  static final Set<String> _warmingDirs = {};
+
+  /// Silently warms the 24-hour disk subtitle cache for a `cloud115` anime
+  /// folder when the user opens its detail page, so the very first tap on Play
+  /// launches immediately instead of waiting for `files/getid` + `listFiles`.
+  ///
+  /// Strictly rate-limited and no-ops when already cached or in risk cooldown.
+  static Future<void> warmDirSubtitlesIfUncached(Episode episode) async {
+    if (episode.sourceType != 'cloud115') return;
+    if (Native115RateLimiter.instance.isCoolingDown) return;
+    try {
+      final cfg = await MagnetOfflineSettingsService.instance.load();
+      final cookie = normalize115Cookie(cfg.native115Cookie);
+      if (!hasRequired115CookieKeys(cookie)) return;
+      final ownerUid = extract115UidFromCookie(cookie);
+      final parsed = parseCloud115Uri(episode.filePath);
+      final idx = parsed.cloudPath.lastIndexOf('/');
+      final parent = idx <= 0 ? '/' : parsed.cloudPath.substring(0, idx);
+      if (parent == '/') return;
+      if (Native115Client.peekCachedDir(parent, cookie) != null) return;
+      final diskCached = await loadCachedDirSubtitles(ownerUid, parent);
+      if (diskCached != null) return;
+      final key = '$ownerUid:$parent';
+      if (!_warmingDirs.add(key)) return;
+      try {
+        final entries = await Native115Client(cookie: cookie).listFiles(parent);
+        final rawSubs = <({String name, String pickCode})>[];
+        var videoCount = 0;
+        for (final entry in entries) {
+          if (entry.isDirectory) continue;
+          if (entry.pickCode.isNotEmpty && _isSubtitleFile(entry.name)) {
+            rawSubs.add((name: entry.name, pickCode: entry.pickCode));
+          } else {
+            final dot = entry.name.lastIndexOf('.');
+            if (dot > 0 &&
+                kDefaultVideoExts.contains(
+                  entry.name.substring(dot + 1).toLowerCase(),
+                )) {
+              videoCount += 1;
+            }
+          }
+        }
+        await saveCachedDirSubtitles(ownerUid, {
+          parent: (videoCount: videoCount, subtitles: rawSubs),
+        });
+      } finally {
+        _warmingDirs.remove(key);
+      }
+    } catch (_) {}
+  }
+
   Future<Map<String, ({int modifiedAt, List<ScannedFile> files})>>
   _loadDirCache(String ownerUid) async {
     final result = <String, ({int modifiedAt, List<ScannedFile> files})>{};
@@ -729,6 +886,11 @@ class Cloud115MediaSource extends MediaSource {
     final client = Native115Client(cookie: cookie);
     final cache = await _loadDirCache(ownerUid);
     final nextCache = <String, ({int modifiedAt, List<ScannedFile> files})>{};
+    final subtitleUpdates =
+        <
+          String,
+          ({int videoCount, List<({String name, String pickCode})> subtitles})
+        >{};
     final out = <ScannedFile>[];
 
     Future<List<ScannedFile>> walkDir(
@@ -755,6 +917,8 @@ class Cloud115MediaSource extends MediaSource {
         forceRefresh: depth == 0 && !incremental,
       );
       final collected = <ScannedFile>[];
+      final dirSubs = <({String name, String pickCode})>[];
+      var dirVideoCount = 0;
       for (final entry in entries) {
         if (isCancelled?.call() == true) {
           throw const _SafScanCancelled();
@@ -773,6 +937,7 @@ class Cloud115MediaSource extends MediaSource {
           collected.addAll(childFiles);
         } else if (_matchesVideoRules(entry, rules, allowedExts)) {
           if (entry.pickCode.isEmpty) continue;
+          dirVideoCount += 1;
           collected.add(
             ScannedFile(
               uri: buildCloud115FileUri(
@@ -785,7 +950,15 @@ class Cloud115MediaSource extends MediaSource {
               fileSize: entry.size,
             ),
           );
+        } else if (entry.pickCode.isNotEmpty && _isSubtitleFile(entry.name)) {
+          dirSubs.add((name: entry.name, pickCode: entry.pickCode));
         }
+      }
+      if (dirVideoCount > 0 || dirSubs.isNotEmpty) {
+        subtitleUpdates[dirPath] = (
+          videoCount: dirVideoCount,
+          subtitles: dirSubs,
+        );
       }
       if (knownModifiedAt > 0) {
         nextCache[dirPath] = (modifiedAt: knownModifiedAt, files: collected);
@@ -800,6 +973,9 @@ class Cloud115MediaSource extends MediaSource {
       cache,
     )..addAll(nextCache);
     await _saveDirCache(ownerUid, mergedCache);
+    if (subtitleUpdates.isNotEmpty) {
+      await saveCachedDirSubtitles(ownerUid, subtitleUpdates);
+    }
     return out;
   }
 

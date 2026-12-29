@@ -22,6 +22,7 @@ import '../services/scan_coordinator.dart';
 import '../services/bangumi_discovery_service.dart';
 import '../services/bangumi_mirror.dart';
 import '../services/magnet_offline_settings.dart';
+import '../services/media_source.dart';
 import '../widgets/cover_header.dart';
 import '../widgets/match_correction_dialog.dart';
 import '../widgets/mikan_icon.dart';
@@ -67,6 +68,7 @@ class _DetailPageState extends ConsumerState<DetailPage>
   final _scrollController = ScrollController();
   Anime? _animeSnapshot;
   bool _didConsumeNewFiles = false;
+  bool _didWarmCloud115Subs = false;
   final _targetKey = GlobalKey();
   bool _targetHandled = false;
   bool _targetHighlight = true;
@@ -123,12 +125,37 @@ class _DetailPageState extends ConsumerState<DetailPage>
       if (!mounted) return;
       final target = _targetKey.currentContext;
       if (target == null || !target.mounted) return;
+      final duration = MediaQuery.disableAnimationsOf(target)
+          ? Duration.zero
+          : const Duration(milliseconds: 350);
+      // Inside NestedScrollView, Scrollable.ensureVisible only drives the
+      // inner ScrollPosition and does not collapse the outer SliverAppBar,
+      // which leaves deep episodes unreachable. Collapse the outer header
+      // first when the target sits below the initial fold.
+      if (_scrollController.hasClients &&
+          _scrollController.position.maxScrollExtent > 0) {
+        final box = target.findRenderObject() as RenderBox?;
+        final viewportHeight = MediaQuery.sizeOf(context).height;
+        if (box != null &&
+            box.localToGlobal(Offset.zero).dy > viewportHeight * 0.7) {
+          if (duration == Duration.zero) {
+            _scrollController.jumpTo(
+              _scrollController.position.maxScrollExtent,
+            );
+          } else {
+            await _scrollController.animateTo(
+              _scrollController.position.maxScrollExtent,
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+            );
+          }
+          if (!mounted || !target.mounted) return;
+        }
+      }
       await Scrollable.ensureVisible(
         target,
         alignment: 0.3,
-        duration: MediaQuery.disableAnimationsOf(target)
-            ? Duration.zero
-            : const Duration(milliseconds: 350),
+        duration: duration,
       );
       if (!mounted) return;
       _targetTimer = Timer(const Duration(seconds: 3), () {
@@ -178,6 +205,7 @@ class _DetailPageState extends ConsumerState<DetailPage>
         oldWidget.initialAnime != widget.initialAnime) {
       _animeSnapshot = widget.initialAnime;
       _didConsumeNewFiles = false;
+      _didWarmCloud115Subs = false;
     }
   }
 
@@ -278,6 +306,17 @@ class _DetailPageState extends ConsumerState<DetailPage>
                 _consumeNewFilesAfterFirstFrame(episodes);
                 _backfillTitlesAfterFirstFrame(anime, episodes);
                 _locateTarget(episodes);
+                if (!_didWarmCloud115Subs && episodes.isNotEmpty) {
+                  _didWarmCloud115Subs = true;
+                  for (final ep in episodes) {
+                    if (ep.sourceType == 'cloud115') {
+                      unawaited(
+                        Cloud115MediaSource.warmDirSubtitlesIfUncached(ep),
+                      );
+                      break;
+                    }
+                  }
+                }
                 return _EpisodeList(
                   targetEpisodeId: widget.initialEpisodeId,
                   targetKey: _targetKey,
@@ -472,111 +511,212 @@ class _DetailPageState extends ConsumerState<DetailPage>
     );
   }
 
-  /// AppBar actions (Bangumi 主页 / 下载 / 刷新 / 重新匹配). Window buttons are
-  /// followed by desktop window controls in the pinned SliverAppBar.
+  /// AppBar actions (Bangumi 主页 / 下载 / 刷新 / 重新匹配). On narrow screens
+  /// secondary actions collapse into an overflow menu so the toolbar never
+  /// overflows or crowds out the collapsed title.
   List<Widget> _buildActions(BuildContext context, Anime anime) {
-    return [
-      IconButton(
-        tooltip: '在线搜索字幕',
-        icon: const Icon(Icons.subtitles_outlined),
-        onPressed: () async {
-          final epsAsync = ref.read(episodesProvider(widget.animeId));
-          final episodes =
-              epsAsync.asData?.value ??
-              (await ref.read(episodesProvider(widget.animeId).future)) ??
-              const <Episode>[];
-          if (!context.mounted) return;
-          if (episodes.isEmpty) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('当前番剧暂无可匹配剧集')),
-            );
-            return;
-          }
-          await Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => OnlineSubtitlePage(
-                anime: anime,
-                episodes: episodes,
-              ),
-            ),
-          );
-        },
-      ),
-      if (anime.bangumiId != null)
-        PopupMenuButton<String>(
-          tooltip: '资源与追更',
-          icon: const Icon(Icons.bolt_rounded),
-          onSelected: (value) async {
-            final bgmId = anime.bangumiId!.toInt();
-            final title = _titleOf(anime);
-            final orig = anime.name ?? title;
-            Future<void> onDone() async {
-              if (!mounted) return;
-              await ref
-                  .read(scanCoordinatorProvider.notifier)
-                  .start(
-                    incremental: true,
-                    preferredCloudPath: MagnetOfflineSettingsService
-                        .instance
-                        .config
-                        .activeTargetRootPath,
-                  );
-            }
+    Future<void> openOnlineSubtitles() async {
+      final epsAsync = ref.read(episodesProvider(widget.animeId));
+      final episodes =
+          epsAsync.asData?.value ??
+          (await ref.read(episodesProvider(widget.animeId).future)) ??
+          const <Episode>[];
+      if (!context.mounted) return;
+      if (episodes.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('当前番剧暂无可匹配剧集')),
+        );
+        return;
+      }
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => OnlineSubtitlePage(
+            anime: anime,
+            episodes: episodes,
+          ),
+        ),
+      );
+    }
 
-            if (value == 'magnet') {
-              await showMagnetSearchDialog(
-                context,
-                subjectId: bgmId,
-                animeTitle: title,
-                originalTitle: orig,
-                airDate: anime.airDate,
-                tags: anime.tags,
-                totalEps: anime.totalEps?.toInt(),
-                libraryEpisodeCount: anime.episodeCount,
-                onOrganizeCompleted: onDone,
-              );
-            } else if (value == 'chase') {
-              await showAniRssSubscribeDialog(
-                context,
-                subjectId: bgmId,
-                animeTitle: title,
-                originalTitle: orig,
-                airDate: anime.airDate,
-                airWeekday: anime.airWeekday,
-                totalEps: anime.totalEps?.toInt(),
-                coverUrl: anime.coverUrl,
-                libraryEpisodeCount: anime.episodeCount,
-                onOrganizeCompleted: onDone,
-              );
+    Future<void> openRematch() async {
+      final resultId = await showDialog<int>(
+        context: context,
+        builder: (_) => MatchCorrectionDialog(
+          animeId: widget.animeId,
+          initialKeyword: anime.titleRaw,
+        ),
+      );
+      if (resultId == null || !context.mounted) return;
+      ref.invalidate(animeListProvider);
+      ref.invalidate(episodesProvider(widget.animeId));
+      if (resultId == widget.animeId) {
+        // Same entry survived — just refresh it in place.
+        ref.invalidate(animeDetailProvider(widget.animeId));
+        await _reloadAnimeSnapshot();
+      } else {
+        // A merge folded this entry into another (deleting this one). The
+        // old id is now gone, which used to strand the page on the bare
+        // "未找到" screen. Replace this route with the surviving entry.
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => DetailPage(animeId: resultId)),
+        );
+      }
+    }
+
+    final resourceMenu = anime.bangumiId == null
+        ? null
+        : PopupMenuButton<String>(
+            tooltip: '资源与追更',
+            icon: const Icon(Icons.bolt_rounded),
+            onSelected: (value) async {
+              final bgmId = anime.bangumiId!.toInt();
+              final title = _titleOf(anime);
+              final orig = anime.name ?? title;
+              Future<void> onDone() async {
+                if (!mounted) return;
+                await ref
+                    .read(scanCoordinatorProvider.notifier)
+                    .start(
+                      incremental: true,
+                      preferredCloudPath: MagnetOfflineSettingsService
+                          .instance
+                          .config
+                          .activeTargetRootPath,
+                    );
+              }
+
+              if (value == 'magnet') {
+                await showMagnetSearchDialog(
+                  context,
+                  subjectId: bgmId,
+                  animeTitle: title,
+                  originalTitle: orig,
+                  airDate: anime.airDate,
+                  tags: anime.tags,
+                  totalEps: anime.totalEps?.toInt(),
+                  libraryEpisodeCount: anime.episodeCount,
+                  onOrganizeCompleted: onDone,
+                );
+              } else if (value == 'chase') {
+                await showAniRssSubscribeDialog(
+                  context,
+                  subjectId: bgmId,
+                  animeTitle: title,
+                  originalTitle: orig,
+                  airDate: anime.airDate,
+                  airWeekday: anime.airWeekday,
+                  totalEps: anime.totalEps?.toInt(),
+                  coverUrl: anime.coverUrl,
+                  libraryEpisodeCount: anime.episodeCount,
+                  onOrganizeCompleted: onDone,
+                );
+              }
+            },
+            itemBuilder: (ctx) => [
+              const PopupMenuItem<String>(
+                value: 'magnet',
+                child: Row(
+                  children: [
+                    Icon(Icons.bolt_rounded, size: 18),
+                    SizedBox(width: 10),
+                    Text('搜索磁力 / 补集'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'chase',
+                child: Row(
+                  children: [
+                    MikanIcon(
+                      size: 18,
+                      color: Theme.of(ctx).colorScheme.primary,
+                      filled: true,
+                    ),
+                    const SizedBox(width: 10),
+                    const Text('自动追番 / 追更规则'),
+                  ],
+                ),
+              ),
+            ],
+          );
+
+    final compactToolbar = MediaQuery.sizeOf(context).width < 520;
+    if (compactToolbar) {
+      return [
+        ?resourceMenu,
+        _DownloadBadge(animeId: widget.animeId),
+        PopupMenuButton<String>(
+          tooltip: '更多操作',
+          icon: const Icon(Icons.more_vert),
+          onSelected: (value) async {
+            switch (value) {
+              case 'subtitles':
+                await openOnlineSubtitles();
+              case 'bangumi':
+                if (anime.bangumiId != null) {
+                  await _openBangumi(anime.bangumiId!.toInt());
+                }
+              case 'refresh':
+                if (!_refreshing) await _refreshMetadata(context);
+              case 'rematch':
+                await openRematch();
             }
           },
-          itemBuilder: (ctx) => [
+          itemBuilder: (_) => [
             const PopupMenuItem<String>(
-              value: 'magnet',
+              value: 'subtitles',
               child: Row(
                 children: [
-                  Icon(Icons.bolt_rounded, size: 18),
+                  Icon(Icons.subtitles_outlined, size: 18),
                   SizedBox(width: 10),
-                  Text('搜索磁力 / 补集'),
+                  Text('在线搜索字幕'),
                 ],
               ),
             ),
+            if (anime.bangumiId != null)
+              const PopupMenuItem<String>(
+                value: 'bangumi',
+                child: Row(
+                  children: [
+                    Icon(Icons.open_in_new, size: 18),
+                    SizedBox(width: 10),
+                    Text('打开 Bangumi 主页'),
+                  ],
+                ),
+              ),
             PopupMenuItem<String>(
-              value: 'chase',
+              value: 'refresh',
+              enabled: !_refreshing,
+              child: const Row(
+                children: [
+                  Icon(Icons.cloud_sync_outlined, size: 18),
+                  SizedBox(width: 10),
+                  Text('刷新 Bangumi 数据'),
+                ],
+              ),
+            ),
+            const PopupMenuItem<String>(
+              value: 'rematch',
               child: Row(
                 children: [
-                  MikanIcon(
-                    size: 18,
-                    color: Theme.of(ctx).colorScheme.primary,
-                    filled: true,
-                  ),
-                  const SizedBox(width: 10),
-                  const Text('自动追番 / 追更规则'),
+                  Icon(Icons.edit, size: 18),
+                  SizedBox(width: 10),
+                  Text('重新匹配'),
                 ],
               ),
             ),
           ],
         ),
+      ];
+    }
+
+    return [
+      IconButton(
+        tooltip: '在线搜索字幕',
+        icon: const Icon(Icons.subtitles_outlined),
+        onPressed: openOnlineSubtitles,
+      ),
+      ?resourceMenu,
       if (anime.bangumiId != null)
         IconButton(
           tooltip: '打开 Bangumi 主页',
@@ -602,30 +742,7 @@ class _DetailPageState extends ConsumerState<DetailPage>
       IconButton(
         tooltip: '重新匹配',
         icon: const Icon(Icons.edit),
-        onPressed: () async {
-          final resultId = await showDialog<int>(
-            context: context,
-            builder: (_) => MatchCorrectionDialog(
-              animeId: widget.animeId,
-              initialKeyword: anime.titleRaw,
-            ),
-          );
-          if (resultId == null || !context.mounted) return;
-          ref.invalidate(animeListProvider);
-          ref.invalidate(episodesProvider(widget.animeId));
-          if (resultId == widget.animeId) {
-            // Same entry survived — just refresh it in place.
-            ref.invalidate(animeDetailProvider(widget.animeId));
-            await _reloadAnimeSnapshot();
-          } else {
-            // A merge folded this entry into another (deleting this one). The
-            // old id is now gone, which used to strand the page on the bare
-            // "未找到" screen. Replace this route with the surviving entry.
-            Navigator.of(context).pushReplacement(
-              MaterialPageRoute(builder: (_) => DetailPage(animeId: resultId)),
-            );
-          }
-        },
+        onPressed: openRematch,
       ),
     ];
   }
@@ -1356,11 +1473,15 @@ class _EpisodeList extends StatelessWidget {
       ],
     ];
 
-    // When jumping to a specific watch-history episode, keep all children
-    // mounted so targetKey resolves for Scrollable.ensureVisible.
+    // When jumping to a specific watch-history episode, mount all children in
+    // one Column so targetKey resolves immediately for Scrollable.ensureVisible
+    // even inside NestedScrollView (SliverList remains lazy beyond cacheExtent).
     if (targetEpisodeId != null) {
-      return SliverList.list(
-        children: [for (final entry in entries) buildEntry(entry)],
+      return SliverToBoxAdapter(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [for (final entry in entries) buildEntry(entry)],
+        ),
       );
     }
     return SliverList.builder(

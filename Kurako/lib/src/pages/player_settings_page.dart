@@ -188,6 +188,66 @@ class _PlayerSettingsPageState extends ConsumerState<PlayerSettingsPage>
                     .read(settingsProvider.notifier)
                     .setUseExternalPlayer(value),
               ),
+              if (Platform.isAndroid)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '单集边播边缓存上限',
+                        style: Theme.of(context).textTheme.bodyLarge,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '仅缓存当前正在播放的单集，退出或切集自动清理',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(
+                            context,
+                          ).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          for (final option in const <(int, String)>[
+                            (0, '关闭'),
+                            (512, '512 MB'),
+                            (1024, '1 GB'),
+                            (2048, '2 GB'),
+                            (4096, '4 GB'),
+                          ])
+                            ChoiceChip(
+                              label: Text(option.$2),
+                              showCheckmark: false,
+                              selected:
+                                  ((_mpvexSummary['streamDiskCacheMb'] as num?)
+                                          ?.toInt() ??
+                                      2048) ==
+                                  option.$1,
+                              onSelected: (_) async {
+                                setState(() {
+                                  _mpvexSummary = {
+                                    ..._mpvexSummary,
+                                    'streamDiskCacheMb': option.$1,
+                                  };
+                                });
+                                await MpvexPlayerBridge.instance
+                                    .setBehaviorPrefs(
+                                      streamDiskCacheMb: option.$1,
+                                    );
+                                await _refreshMpvexSummary(
+                                  syncIntoKurako: false,
+                                );
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
               if (settings.useExternalPlayer &&
                   !Platform.isAndroid &&
                   !Platform.isIOS) ...[

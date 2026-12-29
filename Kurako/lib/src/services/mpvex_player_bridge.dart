@@ -74,11 +74,13 @@ class MpvexPlayerBridge {
   Future<void> setBehaviorPrefs({
     bool? savePosition,
     bool? autoplayNext,
+    int? streamDiskCacheMb,
   }) async {
     if (!Platform.isAndroid) return;
     await _channel.invokeMethod<void>('setBehaviorPrefs', {
       'savePosition': savePosition,
       'autoplayNext': autoplayNext,
+      'streamDiskCacheMb': streamDiskCacheMb,
     });
   }
 
@@ -270,7 +272,7 @@ class MpvexPlayerBridge {
   }
 
   Future<Map<String, dynamic>> _resolveEpisode(Episode ep) async {
-    final playableUrl = await _resolvePlayableUrl(ep);
+    final playable = await _resolvePlayable(ep);
     final dirListing = await _listAllSameDirSubtitles(ep);
     final config = await SubtitleMatchConfig.load();
     final autoMatched = SubtitleMatcher.match(
@@ -300,7 +302,8 @@ class MpvexPlayerBridge {
       'episodeTitle': ep.title ?? '',
       'fileName': ep.fileName,
       'mediaKey': mediaKey,
-      'playableUrl': playableUrl,
+      'playableUrl': playable.url,
+      'httpHeaders': playable.httpHeaders,
       'resumePositionMs': _autoResume ? ep.lastPositionMs.toInt() : 0,
       'subtitles': stagedSubtitles,
       'directorySubtitles': [
@@ -310,28 +313,56 @@ class MpvexPlayerBridge {
     };
   }
 
-  Future<String> _resolvePlayableUrl(Episode ep) async {
+  Future<({String url, Map<String, String> httpHeaders})> _resolvePlayable(
+    Episode ep,
+  ) async {
     if (ep.sourceType == 'smb') {
       final local = await rust.downloadedLocalPath(smbUri: ep.filePath);
-      if (local != null) return local;
+      if (local != null) return (url: local, httpHeaders: const <String, String>{});
       final proxyUrl = await rust.smbPlayableUrl(smbUri: ep.filePath);
       _activeProxyUrls.add(proxyUrl);
-      return proxyUrl;
+      return (url: proxyUrl, httpHeaders: const <String, String>{});
     }
     if (ep.sourceType == 'webdav') {
       final local = await rust.downloadedLocalPath(smbUri: ep.filePath);
-      if (local != null) return local;
+      if (local != null) return (url: local, httpHeaders: const <String, String>{});
       final proxyUrl = await rust.webdavPlayableUrl(remoteUri: ep.filePath);
       _activeProxyUrls.add(proxyUrl);
-      return proxyUrl;
+      return (url: proxyUrl, httpHeaders: const <String, String>{});
     }
     if (ep.sourceType == 'cloud115') {
-      final handle = await Cloud115MediaSource().resolvePlayable(ep);
-      _activeCloud115ProxyUrls.add(handle.uri);
-      return handle.uri;
+      final cfg = await MagnetOfflineSettingsService.instance.load();
+      final cookie = normalize115Cookie(cfg.native115Cookie);
+      if (!hasRequired115CookieKeys(cookie)) {
+        throw StateError('尚未登录 115 网盘，请先在设置中扫码登录');
+      }
+      final parsed = parseCloud115Uri(ep.filePath);
+      var pc = parsed.pickCode;
+      if (pc.isEmpty) {
+        final norm = parsed.cloudPath;
+        final idx = norm.lastIndexOf('/');
+        final parent = idx <= 0 ? '/' : norm.substring(0, idx);
+        final entries = await Native115Client(cookie: cookie).listFiles(parent);
+        for (final e in entries) {
+          if (!e.isDirectory && e.name == ep.fileName && e.pickCode.isNotEmpty) {
+            pc = e.pickCode;
+            break;
+          }
+        }
+      }
+      if (pc.isEmpty) {
+        throw StateError('无法找到 115 文件「${ep.fileName}」的 pickcode，请重新扫描目录');
+      }
+      final reg = await Native115StreamProxy.instance.registerDirectRedirect(
+        pickCode: pc,
+        fileName: ep.fileName,
+        cookie: cookie,
+      );
+      _activeCloud115ProxyUrls.add(reg.proxyUrl);
+      return (url: reg.proxyUrl, httpHeaders: reg.httpHeaders);
     }
     // SAF content:// URIs MUST be handed directly to mpvex (let PlayerActivity openContentFd).
-    return ep.filePath;
+    return (url: ep.filePath, httpHeaders: const <String, String>{});
   }
 
   Future<({List<SubtitleCandidate> subtitles, int videoCount})>
@@ -396,20 +427,71 @@ class MpvexPlayerBridge {
         if (!hasRequired115CookieKeys(cookie)) {
           return (subtitles: const <SubtitleCandidate>[], videoCount: 0);
         }
+        final ownerUid = extract115UidFromCookie(cookie);
         final parsed = parseCloud115Uri(ep.filePath);
         final idx = parsed.cloudPath.lastIndexOf('/');
         final parent = idx <= 0 ? '/' : parsed.cloudPath.substring(0, idx);
+
+        // Fast path 1: in-memory directory cache (0ms, 0 API requests).
+        final memEntries = Native115Client.peekCachedDir(parent, cookie);
+        if (memEntries != null) {
+          final subs = <SubtitleCandidate>[];
+          var videoCount = 0;
+          for (final entry in memEntries) {
+            if (entry.isDirectory) continue;
+            if (_isVideoFileName(entry.name)) videoCount += 1;
+            if (entry.name == ep.fileName ||
+                entry.pickCode.isEmpty ||
+                !isSubtitleFileName(entry.name)) {
+              continue;
+            }
+            final uri = await Native115StreamProxy.instance.registerPlayable(
+              pickCode: entry.pickCode,
+              fileName: entry.name,
+              cookie: cookie,
+              prewarm: false,
+            );
+            _activeCloud115ProxyUrls.add(uri);
+            subs.add(SubtitleCandidate(fileName: entry.name, uri: uri));
+          }
+          return (subtitles: subs, videoCount: videoCount);
+        }
+
+        // Fast path 2: persistent disk subtitle cache from scan / prior play
+        // (0ms, 0 API requests across cold app restarts).
+        final diskCached = await Cloud115MediaSource.loadCachedDirSubtitles(
+          ownerUid,
+          parent,
+        );
+        if (diskCached != null) {
+          final subs = <SubtitleCandidate>[];
+          for (final entry in diskCached.subtitles) {
+            if (entry.name == ep.fileName) continue;
+            final uri = await Native115StreamProxy.instance.registerPlayable(
+              pickCode: entry.pickCode,
+              fileName: entry.name,
+              cookie: cookie,
+              prewarm: false,
+            );
+            _activeCloud115ProxyUrls.add(uri);
+            subs.add(SubtitleCandidate(fileName: entry.name, uri: uri));
+          }
+          return (subtitles: subs, videoCount: diskCached.videoCount);
+        }
+
+        // Cold miss: list once and persist subtitles for instant future starts.
         final entries = await Native115Client(cookie: cookie).listFiles(parent);
         final subs = <SubtitleCandidate>[];
+        final rawSubs = <({String name, String pickCode})>[];
         var videoCount = 0;
         for (final entry in entries) {
           if (entry.isDirectory) continue;
           if (_isVideoFileName(entry.name)) videoCount += 1;
-          if (entry.name == ep.fileName ||
-              entry.pickCode.isEmpty ||
-              !isSubtitleFileName(entry.name)) {
+          if (entry.pickCode.isEmpty || !isSubtitleFileName(entry.name)) {
             continue;
           }
+          rawSubs.add((name: entry.name, pickCode: entry.pickCode));
+          if (entry.name == ep.fileName) continue;
           final uri = await Native115StreamProxy.instance.registerPlayable(
             pickCode: entry.pickCode,
             fileName: entry.name,
@@ -419,6 +501,11 @@ class MpvexPlayerBridge {
           _activeCloud115ProxyUrls.add(uri);
           subs.add(SubtitleCandidate(fileName: entry.name, uri: uri));
         }
+        unawaited(
+          Cloud115MediaSource.saveCachedDirSubtitles(ownerUid, {
+            parent: (videoCount: videoCount, subtitles: rawSubs),
+          }),
+        );
         return (subtitles: subs, videoCount: videoCount);
       }
 

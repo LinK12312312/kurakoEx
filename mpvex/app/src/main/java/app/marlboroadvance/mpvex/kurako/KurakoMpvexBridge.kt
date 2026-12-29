@@ -16,6 +16,36 @@ import java.io.File
  * Pure-Android entrypoint exposed by the :mpvex module to Kurako's host Activity/Channel.
  */
 object KurakoMpvexBridge {
+  private const val CACHE_PREFS_NAME = "kurako_mpvex_cache"
+  private const val KEY_STREAM_DISK_CACHE_MB = "stream_disk_cache_mb"
+  const val DEFAULT_STREAM_DISK_CACHE_MB = 2048
+  const val STREAM_DISK_CACHE_DIR = "mpv_stream_cache"
+
+  fun getStreamDiskCacheMb(context: Context): Int {
+    val prefs = context.getSharedPreferences(CACHE_PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getInt(KEY_STREAM_DISK_CACHE_MB, DEFAULT_STREAM_DISK_CACHE_MB).coerceIn(0, 4096)
+  }
+
+  fun setStreamDiskCacheMb(context: Context, maxMb: Int) {
+    val clamped = maxMb.coerceIn(0, 4096)
+    context
+      .getSharedPreferences(CACHE_PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putInt(KEY_STREAM_DISK_CACHE_MB, clamped)
+      .apply()
+  }
+
+  fun clearStreamDiskCache(context: Context) {
+    runCatching {
+      val dir = File(context.cacheDir, STREAM_DISK_CACHE_DIR)
+      if (dir.exists()) {
+        dir.listFiles()?.forEach { child ->
+          runCatching { child.deleteRecursively() }
+        }
+      }
+    }
+  }
+
   fun registerCallbacks(callbacks: KurakoSessionCallbacks) {
     KurakoSessionManager.callbacks = callbacks
   }
@@ -89,6 +119,7 @@ object KurakoMpvexBridge {
       "defaultZoom" to playerPrefs.defaultVideoZoom.get().toDouble(),
       "subFontSize" to subPrefs.fontSize.get(),
       "subLanguages" to subPrefs.preferredLanguages.get(),
+      "streamDiskCacheMb" to getStreamDiskCacheMb(context),
     )
   }
 
@@ -96,6 +127,7 @@ object KurakoMpvexBridge {
     context: Context,
     savePosition: Boolean?,
     autoplayNext: Boolean?,
+    streamDiskCacheMb: Int? = null,
   ) {
     MpvexInitializer.ensureInitialized(context)
     val playerPrefs = GlobalContext.get().get<PlayerPreferences>()
@@ -104,6 +136,12 @@ object KurakoMpvexBridge {
     }
     if (autoplayNext != null) {
       playerPrefs.autoplayNextVideo.set(autoplayNext)
+    }
+    if (streamDiskCacheMb != null) {
+      setStreamDiskCacheMb(context, streamDiskCacheMb)
+      if (streamDiskCacheMb <= 0) {
+        clearStreamDiskCache(context)
+      }
     }
   }
 

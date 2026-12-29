@@ -5,14 +5,17 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'cloud_offline_client.dart';
 import 'magnet_offline_settings.dart';
 
-/// Conservative desktop browser User-Agent matched to 115's web/passport APIs.
+/// Unified modern 115 client User-Agent verified against both 115 APIs and
+/// 115 CDN nodes (replaces legacy `115Browser/27.0.5.7` which 115 CDN rejects
+/// with 403). Kept single & consistent across all requests for a cookie.
 const String kNative115UserAgent =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-    '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 115Browser/27.0.5.7';
+    'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 115disk/30.1.0';
 
 /// Independent 115 QR login terminal types chosen specifically so they do NOT
 /// kick out the user's primary mobile 115 App (`android` / `ios`) or PC web.
@@ -157,6 +160,50 @@ bool hasRequired115CookieKeys(String raw) {
 String extract115UidFromCookie(String raw) {
   final m = RegExp(r'(?:^|;\s*)UID=(\d+)', caseSensitive: false).firstMatch(raw);
   return m?.group(1) ?? '';
+}
+
+/// Extracts the 115 terminal/channel code from `UID=<digits>_<CODE>_<ts>`
+/// (e.g. `R2` = Alipay mini, `R1` = WeChat mini, `I1` = TV, `A1` = Web).
+String extract115TerminalCode(String raw) {
+  final m = RegExp(
+    r'(?:^|;\s*)UID=\d+_([A-Za-z0-9]+)_',
+    caseSensitive: false,
+  ).firstMatch(raw);
+  return (m?.group(1) ?? '').toUpperCase();
+}
+
+/// Human-readable Chinese terminal label parsed from a 115 Cookie's `UID`.
+/// Returns `null` when the cookie does not carry a recognized terminal code.
+String? extract115TerminalLabel(String raw) {
+  final code = extract115TerminalCode(raw);
+  if (code.isEmpty) return null;
+  return switch (code) {
+    'R2' => '支付宝小程序',
+    'R1' => '微信小程序',
+    'I1' => '电视端',
+    'A1' => '网页端',
+    'B1' => '115 浏览器',
+    'D1' => 'Android 端',
+    'D3' => 'Android 兼容端',
+    'F1' => 'iOS 端',
+    'H1' => 'iPad 端',
+    'P1' => 'Windows 客户端',
+    'M1' => 'macOS 客户端',
+    'O1' => 'Linux 客户端',
+    _ => '终端 $code',
+  };
+}
+
+/// Maps a cookie's `UID` terminal code to [Native115AppType] if it matches one
+/// of our built-in QR login terminals.
+Native115AppType? detect115AppTypeFromCookie(String raw) {
+  return switch (extract115TerminalCode(raw)) {
+    'R2' => Native115AppType.alipayMini,
+    'R1' => Native115AppType.wechatMini,
+    'I1' => Native115AppType.tv,
+    'D3' => Native115AppType.qandroid,
+    _ => null,
+  };
 }
 
 /// Global single-channel conservative rate limiter + automatic risk-control
@@ -868,6 +915,8 @@ class Native115QrAuth {
   }
 }
 
+enum _Native115DownloadEndpoint { chrome, android, web }
+
 /// Native direct 115 Cloud client implementing [CloudOfflineClient].
 ///
 /// Key guarantees:
@@ -887,13 +936,16 @@ class Native115Client implements CloudOfflineClient {
   final Native115RateLimiter _limiter;
 
   static const Duration _timeout = Duration(seconds: 20);
-  static const Duration _cacheTtl = Duration(minutes: 10);
+  static const Duration _cacheTtl = Duration(minutes: 30);
   static const Duration _offlineSignTtl = Duration(minutes: 4);
   static const Duration _downUrlCacheTtl = Duration(minutes: 45);
 
   // Shared across short-lived Native115Client instances for the same cookie so
   // directory picker, organizer, and deleter don't redundantly re-query 115.
   static String _cacheOwnerUid = '';
+  static _Native115DownloadEndpoint _preferredDownloadEndpoint =
+      _Native115DownloadEndpoint.android;
+  static bool _preferredEndpointLoaded = false;
   static final Map<String, ({String cid, DateTime savedAt})> _pathCidCache = {};
   static final Map<String, ({List<CloudFileEntry> entries, DateTime savedAt})>
   _dirCache = {};
@@ -905,6 +957,8 @@ class Native115Client implements CloudOfflineClient {
     final uid = extract115UidFromCookie(_cookie);
     if (uid != _cacheOwnerUid) {
       _cacheOwnerUid = uid;
+      _preferredDownloadEndpoint = _Native115DownloadEndpoint.android;
+      _preferredEndpointLoaded = false;
       _pathCidCache.clear();
       _dirCache.clear();
       _downUrlCache.clear();
@@ -913,10 +967,53 @@ class Native115Client implements CloudOfflineClient {
   }
 
   static void clearAllCaches() {
+    _preferredDownloadEndpoint = _Native115DownloadEndpoint.android;
+    _preferredEndpointLoaded = false;
     _pathCidCache.clear();
     _dirCache.clear();
     _downUrlCache.clear();
     _offlineSignCache = null;
+  }
+
+  Future<void> _ensurePreferredEndpointLoaded() async {
+    if (_preferredEndpointLoaded) return;
+    _preferredEndpointLoaded = true;
+    final uid = extract115UidFromCookie(_cookie);
+    if (uid.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('native_115_pref_dl_ep_v2_$uid');
+      for (final ep in _Native115DownloadEndpoint.values) {
+        if (ep.name == saved) {
+          _preferredDownloadEndpoint = ep;
+          break;
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _savePreferredEndpoint(_Native115DownloadEndpoint ep) async {
+    _preferredDownloadEndpoint = ep;
+    final uid = extract115UidFromCookie(_cookie);
+    if (uid.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('native_115_pref_dl_ep_v2_$uid', ep.name);
+    } catch (_) {}
+  }
+
+  /// Returns a fresh in-memory cached directory listing if available without
+  /// issuing any network call.
+  static List<CloudFileEntry>? peekCachedDir(String path, String cookie) {
+    final uid = extract115UidFromCookie(cookie);
+    if (uid.isEmpty || uid != _cacheOwnerUid) return null;
+    final norm = MagnetOfflineConfig.normalizeCloudPath(path);
+    final cached = _dirCache[norm];
+    if (cached != null &&
+        DateTime.now().difference(cached.savedAt) < _cacheTtl) {
+      return List<CloudFileEntry>.of(cached.entries);
+    }
+    return null;
   }
 
   void invalidateDownloadUrlCache(String pickCode) {
@@ -1632,9 +1729,11 @@ class Native115Client implements CloudOfflineClient {
   }
 
   /// Resolves a direct CDN playback URL for a 115 file by its [pickCode].
-  /// Uses the verified `proapi.115.com/app/chrome/downurl` m115-encrypted
-  /// endpoint (with `android/2.0/ufile/download` fallback) and caches links
-  /// for 45 minutes to stay well under 115's rate limits.
+  ///
+  /// Uses a 3-tier resilient chain (45-minute cache):
+  /// 1. `proapi.115.com/app/chrome/downurl` (m115 encrypted)
+  /// 2. `proapi.115.com/android/2.0/ufile/download` (m115 encrypted, Android UA)
+  /// 3. `webapi.115.com/files/download?pickcode=...` (classic web GET fallback)
   Future<Native115DownloadLink> fetchDownloadUrl(
     String pickCode, {
     bool forceRefresh = false,
@@ -1653,120 +1752,246 @@ class Native115Client implements CloudOfflineClient {
       }
     }
 
-    // 1. Primary: chrome/downurl
-    final primary = await _postM115Download(
-      uri: Uri.https('proapi.115.com', '/app/chrome/downurl', {
-        't': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}',
-      }),
-      cookie: cookie,
-      payload: {'pickcode': pc},
-    );
-    if (primary.decoded['state'] == true &&
-        primary.decoded['data'] is String &&
-        (primary.decoded['data'] as String).isNotEmpty) {
-      final plainBytes = m115Decode(
-        primary.decoded['data'] as String,
-        primary.key,
-      );
-      final plainJson = jsonDecode(utf8.decode(plainBytes));
-      if (plainJson is Map) {
-        for (final value in plainJson.values) {
-          if (value is! Map) continue;
-          final urlObj = value['url'];
-          final rawUrl = urlObj is Map ? (urlObj['url'] ?? '').toString() : '';
-          if (rawUrl.isNotEmpty) {
-            final link = Native115DownloadLink(
-              url: rawUrl,
-              cookie: _mergeSetCookies(cookie, primary.setCookies),
-              userAgent: kNative115UserAgent,
-              fileName: (value['file_name'] ?? '').toString(),
-              fileSize: int.tryParse('${value['file_size'] ?? 0}') ?? 0,
-              fetchedAt: DateTime.now(),
-            );
-            _downUrlCache[pc] = link;
-            return link;
-          }
-        }
-      }
-    }
+    await _ensurePreferredEndpointLoaded();
 
-    // 2. Fallback: android/2.0/ufile/download
-    final fallback = await _postM115Download(
-      uri: Uri.https('proapi.115.com', '/android/2.0/ufile/download', {
-        't': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}',
-      }),
-      cookie: cookie,
-      payload: {'pick_code': pc},
-    );
-    if (fallback.decoded['state'] == true &&
-        fallback.decoded['data'] is String &&
-        (fallback.decoded['data'] as String).isNotEmpty) {
-      final plainBytes = m115Decode(
-        fallback.decoded['data'] as String,
-        fallback.key,
-      );
-      final plainJson = jsonDecode(utf8.decode(plainBytes));
-      if (plainJson is Map) {
-        final rawUrl = (plainJson['url'] ?? '').toString().trim();
-        if (rawUrl.isNotEmpty) {
-          final link = Native115DownloadLink(
-            url: rawUrl,
-            cookie: _mergeSetCookies(cookie, fallback.setCookies),
-            userAgent: kNative115UserAgent,
-            fileName: '',
-            fileSize: 0,
-            fetchedAt: DateTime.now(),
-          );
+    final errors = <String>[];
+    final orderedEndpoints = <_Native115DownloadEndpoint>[
+      _preferredDownloadEndpoint,
+      for (final ep in _Native115DownloadEndpoint.values)
+        if (ep != _preferredDownloadEndpoint) ep,
+    ];
+
+    for (var i = 0; i < orderedEndpoints.length; i++) {
+      final ep = orderedEndpoints[i];
+      final isFallback = i > 0;
+      try {
+        Native115DownloadLink? link;
+        switch (ep) {
+          case _Native115DownloadEndpoint.chrome:
+            final res = await _postM115Download(
+              uri: Uri.https('proapi.115.com', '/app/chrome/downurl', {
+                't': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}',
+              }),
+              cookie: cookie,
+              userAgent: kNative115UserAgent,
+              payload: {'pickcode': pc},
+              isFallback: isFallback,
+            );
+            final parsed = parseM115DownloadPayload(
+              decoded: res.decoded,
+              key: res.key,
+            );
+            if (parsed != null) {
+              link = Native115DownloadLink(
+                url: parsed.url,
+                cookie: _mergeSetCookies(cookie, res.setCookies),
+                userAgent: kNative115UserAgent,
+                fileName: parsed.fileName,
+                fileSize: parsed.fileSize,
+                fetchedAt: DateTime.now(),
+              );
+            } else {
+              final msg =
+                  (res.decoded['msg'] ?? res.decoded['error'] ?? '')
+                      .toString()
+                      .trim();
+              if (msg.isNotEmpty) errors.add('chrome: $msg');
+            }
+          case _Native115DownloadEndpoint.android:
+            final res = await _postM115Download(
+              uri: Uri.https('proapi.115.com', '/android/2.0/ufile/download', {
+                't': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}',
+              }),
+              cookie: cookie,
+              userAgent: kNative115UserAgent,
+              payload: {'pick_code': pc},
+              isFallback: isFallback,
+            );
+            final parsed = parseM115DownloadPayload(
+              decoded: res.decoded,
+              key: res.key,
+            );
+            if (parsed != null) {
+              link = Native115DownloadLink(
+                url: parsed.url,
+                cookie: _mergeSetCookies(cookie, res.setCookies),
+                userAgent: kNative115UserAgent,
+                fileName: parsed.fileName,
+                fileSize: parsed.fileSize,
+                fetchedAt: DateTime.now(),
+              );
+            } else {
+              final msg =
+                  (res.decoded['msg'] ?? res.decoded['error'] ?? '')
+                      .toString()
+                      .trim();
+              if (msg.isNotEmpty) errors.add('android: $msg');
+            }
+          case _Native115DownloadEndpoint.web:
+            link = await _getWebDownload(
+              pickCode: pc,
+              cookie: cookie,
+              isFallback: isFallback,
+            );
+        }
+        if (link != null) {
+          unawaited(_savePreferredEndpoint(ep));
           _downUrlCache[pc] = link;
           return link;
         }
+      } on Native115RiskCooldownException {
+        rethrow;
+      } on Native115AuthExpiredException {
+        rethrow;
+      } catch (e) {
+        errors.add(e.toString());
       }
     }
 
-    final errMsg =
-        (primary.decoded['msg'] ??
-                primary.decoded['error'] ??
-                fallback.decoded['msg'] ??
-                '未返回可用直链')
-            .toString()
-            .trim();
-    throw CloudOfflineException('获取 115 播放直链失败：$errMsg');
+    final detail = errors.isEmpty ? '未返回可用直链' : errors.first;
+    if (detail.startsWith('获取 115 直链失败') || detail.startsWith('115 ')) {
+      throw CloudOfflineException(detail);
+    }
+    throw CloudOfflineException('获取 115 播放直链失败：$detail');
   }
 
-  Future<
-    ({
-      Map<String, dynamic> decoded,
-      List<Cookie> setCookies,
-      Uint8List key,
-    })
-  >
-  _postM115Download({
-    required Uri uri,
-    required String cookie,
-    required Map<String, String> payload,
+  /// Extracts `{url, fileName, fileSize}` from decrypted m115 `downurl` /
+  /// `ufile/download` responses (supports both map-by-fid and flat shapes).
+  @visibleForTesting
+  static ({String url, String fileName, int fileSize})?
+  parseM115DownloadPayload({
+    required Map<String, dynamic> decoded,
+    required Uint8List key,
   }) {
-    return _limiter.schedule(() async {
-      final key = m115GenerateKey();
-      final encodedData = m115Encode(
-        Uint8List.fromList(utf8.encode(jsonEncode(payload))),
-        key,
+    if (decoded['state'] != true) return null;
+    final rawData = decoded['data'];
+    if (rawData is! String || rawData.isEmpty) return null;
+    final plainBytes = m115Decode(rawData, key);
+    final plainJson = jsonDecode(utf8.decode(plainBytes));
+    if (plainJson is! Map) return null;
+
+    // Shape A: { "url": "https://..." } or { "url": { "url": "https://..." } }
+    final directUrl = _extractUrlField(plainJson['url']);
+    if (directUrl.isNotEmpty) {
+      return (
+        url: directUrl,
+        fileName: (plainJson['file_name'] ?? '').toString(),
+        fileSize: int.tryParse('${plainJson['file_size'] ?? 0}') ?? 0,
       );
-      final formBody = 'data=${Uri.encodeQueryComponent(encodedData)}';
-      final bodyBytes = utf8.encode(formBody);
+    }
+    // Shape B: { "<fid>": { "file_name": ..., "file_size": ..., "url": { "url": "https://..." } } }
+    for (final value in plainJson.values) {
+      if (value is! Map) continue;
+      final url = _extractUrlField(value['url']);
+      if (url.isNotEmpty) {
+        return (
+          url: url,
+          fileName: (value['file_name'] ?? '').toString(),
+          fileSize: int.tryParse('${value['file_size'] ?? 0}') ?? 0,
+        );
+      }
+    }
+    return null;
+  }
+
+  static String _extractUrlField(Object? urlObj) {
+    if (urlObj is String) return urlObj.trim();
+    if (urlObj is Map) {
+      final inner = urlObj['url'];
+      if (inner is String) return inner.trim();
+    }
+    return '';
+  }
+
+  /// Classifies an HTTP 3xx redirect returned by a 115 API endpoint.
+  /// Returns the target [Uri] to follow if it is a safe `*.115.com` API
+  /// redirect, or throws a clear auth / risk / diagnostic exception otherwise.
+  @visibleForTesting
+  static Uri? resolve115RedirectOrThrow({
+    required int statusCode,
+    required Uri requestUri,
+    required String? locationHeader,
+    Native115RateLimiter? limiter,
+  }) {
+    final loc = (locationHeader ?? '').trim();
+    if (loc.isEmpty) {
+      throw CloudOfflineException(
+        '获取 115 直链失败 (HTTP $statusCode)',
+        statusCode: statusCode,
+      );
+    }
+    final resolved = requestUri.resolve(loc);
+    final host = resolved.host.toLowerCase();
+    final lowerFull = resolved.toString().toLowerCase();
+
+    if (host.contains('captcha') ||
+        lowerFull.contains('security_code') ||
+        lowerFull.contains('captcha')) {
+      final effectiveLimiter = limiter ?? Native115RateLimiter.instance;
+      const reason = '115 需要安全验证（可能因代理/VPN 导致 IP 变动）';
+      effectiveLimiter.triggerCooldown(reason);
+      throw Native115RiskCooldownException(
+        '$reason，建议将 *.115.com 设为直连或在 115 App 完成验证',
+        cooldownUntil:
+            effectiveLimiter.cooldownUntil ??
+            DateTime.now().add(Native115RateLimiter.kDefaultCooldown),
+        statusCode: statusCode,
+      );
+    }
+
+    if (host.contains('passport') ||
+        lowerFull.contains('ct=login') ||
+        lowerFull.contains('/login')) {
+      throw Native115AuthExpiredException(
+        '115 登录会话已失效，请在设置中重新扫码登录',
+        statusCode: statusCode,
+      );
+    }
+
+    // Safe API-level redirect within *.115.com (e.g. host/path migration).
+    if ((host == '115.com' || host.endsWith('.115.com')) &&
+        resolved.path.isNotEmpty &&
+        resolved.path != '/') {
+      return resolved;
+    }
+
+    throw CloudOfflineException(
+      '获取 115 直链失败 (HTTP $statusCode → ${resolved.host}${resolved.path})',
+      statusCode: statusCode,
+    );
+  }
+
+  Future<Native115DownloadLink?> _getWebDownload({
+    required String pickCode,
+    required String cookie,
+    bool isFallback = false,
+  }) {
+    return _limiter.schedule(
+      () async {
+      final uri = Uri.https('webapi.115.com', '/files/download', {
+        'pickcode': pickCode,
+        '_': '${DateTime.now().millisecondsSinceEpoch}',
+      });
       final client = HttpClient()..connectionTimeout = _timeout;
       try {
-        final req = await client.postUrl(uri).timeout(_timeout);
+        final req = await client.getUrl(uri).timeout(_timeout);
+        req.followRedirects = false;
         req.headers.set(HttpHeaders.userAgentHeader, kNative115UserAgent);
         req.headers.set(HttpHeaders.cookieHeader, cookie);
+        req.headers.set(HttpHeaders.refererHeader, 'https://115.com/');
+        req.headers.set('X-Requested-With', 'XMLHttpRequest');
         req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-        req.headers.contentType = ContentType(
-          'application',
-          'x-www-form-urlencoded',
-          charset: 'utf-8',
-        );
-        req.contentLength = bodyBytes.length;
-        req.add(bodyBytes);
         final resp = await req.close().timeout(_timeout);
+        if (resp.statusCode >= 300 && resp.statusCode < 400) {
+          await resp.drain<void>();
+          resolve115RedirectOrThrow(
+            statusCode: resp.statusCode,
+            requestUri: uri,
+            locationHeader: resp.headers.value(HttpHeaders.locationHeader),
+            limiter: _limiter,
+          );
+          return null;
+        }
         final text = await utf8.decoder.bind(resp).join().timeout(_timeout);
         Map<String, dynamic>? decoded;
         try {
@@ -1779,16 +2004,28 @@ class Native115Client implements CloudOfflineClient {
           decoded: decoded,
           limiter: _limiter,
         );
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        if (resp.statusCode < 200 || resp.statusCode >= 300 || decoded == null) {
           throw CloudOfflineException(
             '获取 115 直链失败 (HTTP ${resp.statusCode})',
             statusCode: resp.statusCode,
           );
         }
-        if (decoded == null) {
-          throw const CloudOfflineException('115 直链接口返回格式异常');
+        final url = (decoded['file_url'] ?? '').toString().trim();
+        if (decoded['state'] == true && url.isNotEmpty) {
+          return Native115DownloadLink(
+            url: url,
+            cookie: _mergeSetCookies(cookie, resp.cookies),
+            userAgent: kNative115UserAgent,
+            fileName: (decoded['file_name'] ?? '').toString(),
+            fileSize: int.tryParse('${decoded['file_size'] ?? 0}') ?? 0,
+            fetchedAt: DateTime.now(),
+          );
         }
-        return (decoded: decoded, setCookies: resp.cookies, key: key);
+        final msg = (decoded['msg'] ?? decoded['error'] ?? '').toString().trim();
+        if (msg.isNotEmpty) {
+          throw CloudOfflineException(msg);
+        }
+        return null;
       } on SocketException catch (e) {
         throw CloudOfflineException('无法连接 115 直链服务器：${e.message}');
       } on TimeoutException {
@@ -1796,7 +2033,106 @@ class Native115Client implements CloudOfflineClient {
       } finally {
         client.close(force: true);
       }
-    });
+    },
+      minGapMs: isFallback ? 800 : Native115RateLimiter.kStandardMinGapMs,
+      jitterMaxMs: 200,
+    );
+  }
+
+  Future<
+    ({
+      Map<String, dynamic> decoded,
+      List<Cookie> setCookies,
+      Uint8List key,
+    })
+  >
+  _postM115Download({
+    required Uri uri,
+    required String cookie,
+    required String userAgent,
+    required Map<String, String> payload,
+    bool isFallback = false,
+  }) {
+    return _limiter.schedule(
+      () async {
+      final key = m115GenerateKey();
+      final encodedData = m115Encode(
+        Uint8List.fromList(utf8.encode(jsonEncode(payload))),
+        key,
+      );
+      final formBody = 'data=${Uri.encodeQueryComponent(encodedData)}';
+      final bodyBytes = utf8.encode(formBody);
+      final client = HttpClient()..connectionTimeout = _timeout;
+      try {
+        var currentUri = uri;
+        for (var hop = 0; hop < 3; hop++) {
+          final req = await client.postUrl(currentUri).timeout(_timeout);
+          req.followRedirects = false;
+          req.headers.set(HttpHeaders.userAgentHeader, userAgent);
+          req.headers.set(HttpHeaders.cookieHeader, cookie);
+          req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+          req.headers.contentType = ContentType(
+            'application',
+            'x-www-form-urlencoded',
+            charset: 'utf-8',
+          );
+          req.contentLength = bodyBytes.length;
+          req.add(bodyBytes);
+          final resp = await req.close().timeout(_timeout);
+
+          if (resp.statusCode >= 300 && resp.statusCode < 400) {
+            await resp.drain<void>();
+            final nextUri = resolve115RedirectOrThrow(
+              statusCode: resp.statusCode,
+              requestUri: currentUri,
+              locationHeader: resp.headers.value(HttpHeaders.locationHeader),
+              limiter: _limiter,
+            );
+            if (nextUri != null && hop < 2) {
+              currentUri = nextUri;
+              continue;
+            }
+            throw CloudOfflineException(
+              '获取 115 直链失败 (HTTP ${resp.statusCode})',
+              statusCode: resp.statusCode,
+            );
+          }
+
+          final text = await utf8.decoder.bind(resp).join().timeout(_timeout);
+          Map<String, dynamic>? decoded;
+          try {
+            final parsed = jsonDecode(text);
+            if (parsed is Map<String, dynamic>) decoded = parsed;
+          } catch (_) {}
+          detect115RiskOrAuthError(
+            statusCode: resp.statusCode,
+            rawBody: text,
+            decoded: decoded,
+            limiter: _limiter,
+          );
+          if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            throw CloudOfflineException(
+              '获取 115 直链失败 (HTTP ${resp.statusCode})',
+              statusCode: resp.statusCode,
+            );
+          }
+          if (decoded == null) {
+            throw const CloudOfflineException('115 直链接口返回格式异常');
+          }
+          return (decoded: decoded, setCookies: resp.cookies, key: key);
+        }
+        throw const CloudOfflineException('获取 115 直链失败：重定向次数过多');
+      } on SocketException catch (e) {
+        throw CloudOfflineException('无法连接 115 直链服务器：${e.message}');
+      } on TimeoutException {
+        throw const CloudOfflineException('获取 115 直链超时，请检查网络');
+      } finally {
+        client.close(force: true);
+      }
+    },
+      minGapMs: isFallback ? 800 : Native115RateLimiter.kStandardMinGapMs,
+      jitterMaxMs: 200,
+    );
   }
 
   String _mergeSetCookies(String baseCookie, List<Cookie> setCookies) {

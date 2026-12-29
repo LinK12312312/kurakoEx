@@ -60,3 +60,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
 # target; test code is never part of a shipped library.
 webpki-roots = "=1.0.9"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true

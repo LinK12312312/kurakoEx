@@ -7,6 +7,7 @@ import android.util.AttributeSet
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import app.marlboroadvance.mpvex.preferences.AdvancedPreferences
+import app.marlboroadvance.mpvex.kurako.KurakoMpvexBridge
 import app.marlboroadvance.mpvex.preferences.AudioPreferences
 import app.marlboroadvance.mpvex.preferences.DecoderPreferences
 import app.marlboroadvance.mpvex.preferences.PlayerPreferences
@@ -19,6 +20,7 @@ import `is`.xyz.mpv.keyMapping
 import `is`.xyz.mpv.MPVLib
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
+import java.io.File
 import kotlin.reflect.KProperty
 
 class MPVView(
@@ -115,10 +117,30 @@ class MPVView(
       MPVLib.setOptionString("vf", "format=yuv420p")
     }
     
-    // Cap demuxer cache for mobile to prevent memory issues
-    val cacheMegs = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) 64 else 32
-    MPVLib.setOptionString("demuxer-max-bytes", "${cacheMegs * 1024 * 1024}")
-    MPVLib.setOptionString("demuxer-max-back-bytes", "${cacheMegs * 1024 * 1024}")
+    // Single-episode disk cache (default 2 GB, user-configurable, auto-cleaned
+    // on exit/episode switch) so the current episode survives network drops &
+    // CDN link expiry while enabling instant 0ms seeks.
+    KurakoMpvexBridge.clearStreamDiskCache(context)
+    val diskCacheMb = KurakoMpvexBridge.getStreamDiskCacheMb(context)
+    if (diskCacheMb > 0) {
+      val cacheDir = File(context.cacheDir, KurakoMpvexBridge.STREAM_DISK_CACHE_DIR).apply {
+        mkdirs()
+      }
+      val totalBytes = diskCacheMb.toLong() * 1024L * 1024L
+      val forwardBytes = (totalBytes * 55L) / 100L
+      val backBytes = totalBytes - forwardBytes
+      MPVLib.setOptionString("cache", "yes")
+      MPVLib.setOptionString("cache-on-disk", "yes")
+      MPVLib.setOptionString("demuxer-cache-dir", cacheDir.absolutePath)
+      MPVLib.setOptionString("demuxer-max-bytes", "$forwardBytes")
+      MPVLib.setOptionString("demuxer-max-back-bytes", "$backBytes")
+    } else {
+      // RAM-only cache when single-episode disk caching is disabled.
+      val cacheMegs = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) 64 else 32
+      MPVLib.setOptionString("cache-on-disk", "no")
+      MPVLib.setOptionString("demuxer-max-bytes", "${cacheMegs * 1024 * 1024}")
+      MPVLib.setOptionString("demuxer-max-back-bytes", "${cacheMegs * 1024 * 1024}")
+    }
     
     val logLevel = if (advancedPreferences.verboseLogging.get()) "v" else "warn"
     MPVLib.setOptionString("msg-level", "all=$logLevel")

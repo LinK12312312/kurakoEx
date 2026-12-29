@@ -38,6 +38,7 @@ data class KurakoResolvedEpisode(
   val resumePositionMs: Long,
   val subtitles: List<KurakoSubtitleItem>,
   val directorySubtitles: List<KurakoDirectorySubtitle> = emptyList(),
+  val httpHeaders: Map<String, String> = emptyMap(),
 )
 
 interface KurakoSessionCallbacks {

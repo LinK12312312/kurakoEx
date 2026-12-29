@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kurako/src/rust/models.dart';
@@ -20,6 +21,21 @@ void main() {
       );
       expect(hasRequired115CookieKeys(raw), isTrue);
       expect(extract115UidFromCookie(raw), '123456');
+      expect(extract115TerminalCode(raw), 'R2');
+      expect(extract115TerminalLabel(raw), '支付宝小程序');
+      expect(detect115AppTypeFromCookie(raw), Native115AppType.alipayMini);
+      expect(
+        extract115TerminalLabel('UID=123456_R1_999; CID=a; SEID=b'),
+        '微信小程序',
+      );
+      expect(
+        extract115TerminalLabel('UID=123456_I1_999; CID=a; SEID=b'),
+        '电视端',
+      );
+      expect(
+        extract115TerminalLabel('UID=123456_A1_999; CID=a; SEID=b'),
+        '网页端',
+      );
     });
 
     test('rejects cookies missing required keys', () {
@@ -318,6 +334,190 @@ void main() {
         offlineConfig: cfg,
       );
       expect(blocked.canDelete, isFalse);
+    });
+
+    test('resolve115RedirectOrThrow classifies captcha, login, and safe 115 redirects', () {
+      final limiter = Native115RateLimiter();
+      final reqUri = Uri.parse('https://proapi.115.com/app/chrome/downurl');
+
+      expect(
+        () => Native115Client.resolve115RedirectOrThrow(
+          statusCode: 302,
+          requestUri: reqUri,
+          locationHeader: 'https://captchaapi.115.com/?ac=security_code',
+          limiter: limiter,
+        ),
+        throwsA(isA<Native115RiskCooldownException>()),
+      );
+      expect(limiter.isCoolingDown, isTrue);
+
+      expect(
+        () => Native115Client.resolve115RedirectOrThrow(
+          statusCode: 302,
+          requestUri: reqUri,
+          locationHeader: 'https://115.com/?ct=login',
+        ),
+        throwsA(isA<Native115AuthExpiredException>()),
+      );
+
+      final safe = Native115Client.resolve115RedirectOrThrow(
+        statusCode: 302,
+        requestUri: reqUri,
+        locationHeader: 'https://proapi.115.com/app/chrome/downurl?v=2',
+      );
+      expect(safe?.host, 'proapi.115.com');
+      expect(safe?.path, '/app/chrome/downurl');
+
+      expect(
+        () => Native115Client.resolve115RedirectOrThrow(
+          statusCode: 302,
+          requestUri: reqUri,
+          locationHeader: 'https://115.com/',
+        ),
+        throwsA(
+          isA<CloudOfflineException>().having(
+            (e) => e.message,
+            'message',
+            contains('115.com/'),
+          ),
+        ),
+      );
+    });
+
+    test('Native115StreamProxy serves exact non-chunked 206 Range seeks and HEAD', () async {
+      final payload = Uint8List.fromList(List<int>.generate(4096, (i) => i % 251));
+      final fakeCdn = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => fakeCdn.close(force: true));
+      fakeCdn.listen((req) async {
+        final range = req.headers.value(HttpHeaders.rangeHeader);
+        final res = req.response;
+        res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+        if (range != null && range.startsWith('bytes=')) {
+          final parts = range.substring(6).split('-');
+          final start = int.parse(parts[0]);
+          final end = parts[1].isEmpty
+              ? payload.length - 1
+              : int.parse(parts[1]).clamp(start, payload.length - 1);
+          final slice = payload.sublist(start, end + 1);
+          res.statusCode = HttpStatus.partialContent;
+          res.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes $start-$end/${payload.length}',
+          );
+          if (req.method == 'HEAD') {
+            res.headers.set(HttpHeaders.contentLengthHeader, '${slice.length}');
+            await res.close();
+            return;
+          }
+          res.contentLength = slice.length;
+          res.add(slice);
+          await res.close();
+          return;
+        }
+        res.statusCode = HttpStatus.ok;
+        if (req.method == 'HEAD') {
+          res.headers.set(HttpHeaders.contentLengthHeader, '${payload.length}');
+          await res.close();
+          return;
+        }
+        res.contentLength = payload.length;
+        res.add(payload);
+        await res.close();
+      });
+
+      final proxy = Native115StreamProxy.instance;
+      proxy.debugLinkResolver = (pc, {required forceRefresh}) async =>
+          Native115DownloadLink(
+            url: 'http://127.0.0.1:${fakeCdn.port}/video.mkv',
+            cookie: 'UID=1; CID=2; SEID=3',
+            userAgent: kNative115UserAgent,
+            fileName: 'video.mkv',
+            fileSize: payload.length,
+            fetchedAt: DateTime.now(),
+          );
+      addTearDown(() => proxy.debugLinkResolver = null);
+
+      final proxyUrl = await proxy.registerPlayable(
+        pickCode: 'test_pc',
+        fileName: 'video.mkv',
+        cookie: 'UID=1; CID=2; SEID=3',
+        prewarm: true,
+      );
+      addTearDown(() => proxy.unregisterPlayable(proxyUrl));
+
+      final client = HttpClient()..autoUncompress = false;
+      addTearDown(() => client.close(force: true));
+
+      // Verify HEAD returns exact length without chunked encoding.
+      final headReq = await client.headUrl(Uri.parse(proxyUrl));
+      final headResp = await headReq.close();
+      expect(headResp.statusCode, HttpStatus.ok);
+      expect(headResp.headers.value(HttpHeaders.contentLengthHeader), '4096');
+      expect(headResp.headers.value(HttpHeaders.transferEncodingHeader), isNull);
+      await headResp.drain<void>();
+
+      // Verify multiple random Range seeks return exact slices, exact Content-Length,
+      // and NEVER Transfer-Encoding: chunked.
+      for (final (start, end) in [(0, 63), (2048, 3071), (512, 767), (10, 49)]) {
+        final req = await client.getUrl(Uri.parse(proxyUrl));
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+        final resp = await req.close();
+        expect(resp.statusCode, HttpStatus.partialContent);
+        expect(
+          resp.headers.value(HttpHeaders.contentRangeHeader),
+          'bytes $start-$end/4096',
+        );
+        expect(resp.contentLength, end - start + 1);
+        expect(
+          resp.headers.value(HttpHeaders.transferEncodingHeader),
+          isNull,
+          reason: '206 Partial Content must not use chunked encoding',
+        );
+        final body = await resp.fold<List<int>>(
+          <int>[],
+          (acc, chunk) => acc..addAll(chunk),
+        );
+        expect(body, payload.sublist(start, end + 1));
+      }
+    });
+
+    test('Native115StreamProxy registerDirectRedirect returns 302 Location and headers', () async {
+      final proxy = Native115StreamProxy.instance;
+      proxy.debugLinkResolver = (pc, {required forceRefresh}) async =>
+          Native115DownloadLink(
+            url: 'https://cdn.example.115.com/stream/$pc.mkv?t=123',
+            cookie: 'UID=1_R2_1; CID=2; SEID=3',
+            userAgent: kNative115UserAgent,
+            fileName: 'ep01.mkv',
+            fileSize: 1024,
+            fetchedAt: DateTime.now(),
+          );
+      addTearDown(() => proxy.debugLinkResolver = null);
+
+      final reg = await proxy.registerDirectRedirect(
+        pickCode: 'pc_direct',
+        fileName: 'ep01.mkv',
+        cookie: 'UID=1_R2_1; CID=2; SEID=3',
+      );
+      addTearDown(() => proxy.unregisterPlayable(reg.proxyUrl));
+
+      expect(reg.httpHeaders['User-Agent'], contains('115disk/'));
+      expect(reg.httpHeaders['Cookie'], contains('UID=1_R2_1'));
+      expect(reg.httpHeaders['Referer'], 'https://115.com/');
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final req = await client.getUrl(Uri.parse(reg.proxyUrl));
+      req.followRedirects = false;
+      final resp = await req.close();
+      expect(resp.statusCode, HttpStatus.found);
+      expect(
+        resp.headers.value(HttpHeaders.locationHeader),
+        'https://cdn.example.115.com/stream/pc_direct.mkv?t=123',
+      );
+      expect(resp.headers.value(HttpHeaders.cacheControlHeader), 'no-store');
+      await resp.drain<void>();
     });
   });
 }

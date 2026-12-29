@@ -34,6 +34,31 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         manifestPlaceholders["appLabel"] = "kurakoEx"
+
+        // Align native ABI packaging of subprojects (:mpvex) and AARs
+        // (libarchive) with Flutter's --target-platform when not splitting.
+        val isSplitPerAbi = (project.findProperty("split-per-abi") as String?)
+            ?.equals("true", ignoreCase = true) == true
+        val targetPlatformProp =
+            (project.findProperty("target-platform") as String?)?.trim()
+        if (!isSplitPerAbi && !targetPlatformProp.isNullOrEmpty()) {
+            val abiMap = mapOf(
+                "android-arm" to "armeabi-v7a",
+                "android-arm64" to "arm64-v8a",
+                "android-x64" to "x86_64",
+                "android-x86" to "x86",
+            )
+            val abis = targetPlatformProp
+                .split(",")
+                .mapNotNull { abiMap[it.trim()] }
+                .distinct()
+            if (abis.isNotEmpty()) {
+                ndk {
+                    abiFilters.clear()
+                    abiFilters.addAll(abis)
+                }
+            }
+        }
     }
 
     packaging {
@@ -44,9 +69,15 @@ android {
             excludes += "META-INF/NOTICE*"
             excludes += "META-INF/*.kotlin_module"
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+            // Post-quantum lookup tables pulled in transitively by :mpvex's smbj;
+            // Kurako uses its Rust SMB client and never touches BouncyCastle PQC.
+            excludes += "org/bouncycastle/pqc/**"
         }
         jniLibs {
             useLegacyPackaging = true
+            // :mpvex bundles MediaInfo solely for its standalone file browser;
+            // Kurako uses Rust for library scanning and libmpv for playback.
+            excludes += setOf("**/libmediainfo.so", "**/libzen.so")
         }
     }
 

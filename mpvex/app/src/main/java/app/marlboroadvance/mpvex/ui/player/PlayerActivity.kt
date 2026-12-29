@@ -423,7 +423,12 @@ class PlayerActivity :
     }
 
     // Set HTTP headers (including referer) BEFORE playing the file
-    setHttpHeadersFromExtras(intent.extras)
+    val activeKurakoForHeaders = kurakoSession
+    if (activeKurakoForHeaders != null) {
+      applyKurakoHttpHeaders(activeKurakoForHeaders.currentEpisode)
+    } else {
+      setHttpHeadersFromExtras(intent.extras)
+    }
 
     // Guard against opening a local file that was deleted (e.g. externally)
     // before it was launched. Avoids a blank/stuck player with no feedback.
@@ -624,6 +629,9 @@ class PlayerActivity :
       }
 
       cleanupMPV()
+      if ((isUserFinishing || isFinishing) && !isManualBackgroundPlayback) {
+        KurakoMpvexBridge.clearStreamDiskCache(this)
+      }
       cleanupAudio()
       cleanupReceivers()
       releaseMediaSession()
@@ -1181,6 +1189,34 @@ class PlayerActivity :
         MPVLib.command("sub-add", subfile, flag)
       }
     }
+  }
+
+  /**
+   * Applies per-episode HTTP headers for Kurako sessions and strictly clears
+   * User-Agent / Cookie headers when switching to a source that does not need
+   * them (preventing any cross-source Cookie leakage).
+   */
+  private fun applyKurakoHttpHeaders(resolved: app.marlboroadvance.mpvex.kurako.KurakoResolvedEpisode) {
+    val customHeaders = resolved.httpHeaders
+    if (customHeaders.isEmpty()) {
+      MPVLib.setPropertyString("user-agent", "mpvex")
+      MPVLib.setPropertyString("http-header-fields", "")
+      return
+    }
+    var userAgent = "mpvex"
+    val extraFields = mutableListOf<String>()
+    for ((rawKey, rawVal) in customHeaders) {
+      val key = rawKey.trim()
+      val value = rawVal.trim()
+      if (key.isEmpty() || value.isEmpty()) continue
+      if (key.equals("User-Agent", ignoreCase = true)) {
+        userAgent = value
+      } else {
+        extraFields.add("$key: ${value.replace(",", "\\,")}")
+      }
+    }
+    MPVLib.setPropertyString("user-agent", userAgent)
+    MPVLib.setPropertyString("http-header-fields", extraFields.joinToString(","))
   }
 
   /**
@@ -2555,6 +2591,7 @@ class PlayerActivity :
       mediaIdentifier =
         "kurako_ep_${activeKurako.currentEpisode.episodeId}_${activeKurako.currentEpisode.fileName}"
       startKurakoHeartbeat()
+      applyKurakoHttpHeaders(activeKurako.currentEpisode)
       getPlayableUri(intent)?.let { uri ->
         lifecycleScope.launch(Dispatchers.Default) {
           MPVLib.command("loadfile", uri)
@@ -4022,6 +4059,7 @@ class PlayerActivity :
         }
 
         withContext(Dispatchers.Default) {
+          applyKurakoHttpHeaders(resolved)
           MPVLib.command("loadfile", playableUri)
         }
         KurakoSessionManager.callbacks?.releaseEpisodeUrl(activeKurako.sessionId, oldUrl)
