@@ -248,6 +248,7 @@ class PlayerActivity :
    * Tracks whether we're currently bound to the background playback service.
    */
   private var serviceBound = false
+  private var serviceStarted = false
 
   // ==================== MediaSession ====================
 
@@ -605,12 +606,7 @@ class PlayerActivity :
 
       // Only stop the service if we're not doing manual background playback
       if ((isUserFinishing || isFinishing) && !isManualBackgroundPlayback) {
-        if (serviceBound) {
-          runCatching { unbindService(serviceConnection) }
-          serviceBound = false
-        }
-        stopService(Intent(this, MediaPlaybackService::class.java))
-        mediaPlaybackService = null
+        endBackgroundPlayback()
       }
 
       // Wait for any pending save operation to complete before destroying MPV
@@ -650,6 +646,7 @@ class PlayerActivity :
     if (!mpvInitialized) return
 
     player.isExiting = true
+    viewModel.stopPositionPolling()
 
     // Stop media notification service when activity is destroyed
     endBackgroundPlayback()
@@ -758,6 +755,7 @@ class PlayerActivity :
       // Don't restore UI during normal finish to prevent flickering
       // System will handle UI restoration automatically
       isReady = false
+      runCatching { viewModel.stopPositionPolling() }
       
       // Clean up service when finishing
       if (serviceBound || mediaPlaybackService != null) {
@@ -781,6 +779,7 @@ class PlayerActivity :
       // System will handle UI restoration automatically
       isReady = false
       isUserFinishing = true
+      runCatching { viewModel.stopPositionPolling() }
       
       // Clean up service when finishing
       if (serviceBound || mediaPlaybackService != null) {
@@ -1781,11 +1780,21 @@ class PlayerActivity :
    *
    * @param eventId The MPV event ID
    */
+  internal fun onMpvShutdownImmediate() {
+    player.isExiting = true
+    runCatching { viewModel.stopPositionPolling() }
+  }
+
+  internal fun onMpvEndFileImmediate() {
+    runCatching { viewModel.setFileReady(false) }
+  }
+
   internal fun event(eventId: Int) {
     when (eventId) {
       MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
         handleFileLoaded()
         isReady = true
+        viewModel.setFileReady(true)
       }
 
       MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -1793,6 +1802,7 @@ class PlayerActivity :
         if (!isReady) {
           isReady = true
         }
+        viewModel.setFileReady(true)
         updateRecentlyPlayedDurationIfAvailable()
       }
     }
@@ -3069,6 +3079,7 @@ class PlayerActivity :
     
     try {
       startForegroundService(intent)
+      serviceStarted = true
       bindService(intent, serviceConnection, BIND_AUTO_CREATE)
       Log.d(TAG, "Service start and bind initiated")
     } catch (e: Exception) {
@@ -3082,8 +3093,11 @@ class PlayerActivity :
    * Called when the activity is destroyed to remove the notification.
    */
   private fun endBackgroundPlayback() {
+    if (!serviceBound && !serviceStarted && mediaPlaybackService == null) {
+      return
+    }
     Log.d(TAG, "Ending background playback service")
-    
+
     if (serviceBound) {
       try {
         unbindService(serviceConnection)
@@ -3093,15 +3107,17 @@ class PlayerActivity :
       }
       serviceBound = false
     }
-    
-    // Stop the service which will trigger its onDestroy and cleanup
-    try {
-      stopService(Intent(this, MediaPlaybackService::class.java))
-      Log.d(TAG, "Stop service command sent")
-    } catch (e: Exception) {
-      Log.e(TAG, "Error stopping service", e)
+
+    if (serviceStarted || mediaPlaybackService != null) {
+      try {
+        stopService(Intent(this, MediaPlaybackService::class.java))
+        Log.d(TAG, "Stop service command sent")
+      } catch (e: Exception) {
+        Log.e(TAG, "Error stopping service", e)
+      }
+      serviceStarted = false
     }
-    
+
     mediaPlaybackService = null
   }
 

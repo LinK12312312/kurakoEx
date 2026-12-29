@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -440,7 +441,17 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
 
   final _service = BangumiDiscoveryService.instance;
   final _searchController = TextEditingController();
-  final _searchFocus = FocusNode();
+  late final FocusNode _searchFocus = FocusNode(
+    onKeyEvent: (node, event) {
+      if (event is KeyDownEvent &&
+          (event.logicalKey == LogicalKeyboardKey.enter ||
+              event.logicalKey == LogicalKeyboardKey.numpadEnter)) {
+        _submitFromBox(_searchController.text);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    },
+  );
   final _scrollController = ScrollController();
 
   bool _showBackToTop = false;

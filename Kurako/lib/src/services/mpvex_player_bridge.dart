@@ -54,6 +54,7 @@ class MpvexPlayerBridge {
   bool _autoResume = true;
   List<Episode> _episodes = const [];
   Directory? _subtitleCacheDir;
+  String? get activeSubtitleCacheDirPath => _subtitleCacheDir?.path;
   final Set<String> _activeProxyUrls = <String>{};
   final Set<String> _activeCloud115ProxyUrls = <String>{};
   final WatchRecorder _watchRecorder = WatchRecorder(queue: watchWriteQueue);

@@ -5,6 +5,7 @@ import 'dart:io';
 import '../rust/models.dart';
 import '../state/providers.dart';
 import 'magnet_offline_settings.dart';
+import 'media_source.dart';
 import 'native_115_client.dart';
 
 enum DeletionSourceKind { cloud115, webdav, local, unsupported }
@@ -158,6 +159,8 @@ AnimeDeletionPlan resolveAnimeDeletionPlan({
   if (offlineConfig != null) {
     addProtected(offlineConfig.native115TargetRootPath);
     addProtected(offlineConfig.native115StagingPath);
+    addProtected(offlineConfig.effectiveTvRootPath);
+    addProtected(offlineConfig.effectiveMovieRootPath);
     addProtected(offlineConfig.ovaRootPath);
   }
 
@@ -349,6 +352,7 @@ class LibraryFolderDeleter {
     }
 
     final methodsUsed = <String>{};
+    final deleted115Paths = <String>[];
 
     for (final target in plan.targets) {
       if (target.kind == DeletionSourceKind.cloud115) {
@@ -356,6 +360,7 @@ class LibraryFolderDeleter {
           throw StateError('尚未登录 115 网盘，无法删除 115 目录');
         }
         await native115Client.deleteFiles([target.rawTarget]);
+        deleted115Paths.add(target.rawTarget);
         final idx = target.rawTarget.lastIndexOf('/');
         final parent = idx <= 0 ? '/' : target.rawTarget.substring(0, idx);
         final name = idx < 0
@@ -370,6 +375,7 @@ class LibraryFolderDeleter {
             );
             if (remaining.isEmpty) {
               await native115Client.deleteFiles([parent]);
+              deleted115Paths.add(parent);
             }
           } catch (_) {}
         }
@@ -432,6 +438,7 @@ class LibraryFolderDeleter {
               final cid = await native115Client.resolveDirCid(cand);
               if (cid != null && cid.isNotEmpty && cid != '0') {
                 await native115Client.deleteFiles([cand]);
+                deleted115Paths.add(cand);
                 final idx = cand.lastIndexOf('/');
                 final parent = idx <= 0 ? '/' : cand.substring(0, idx);
                 final name = idx < 0 ? cand : cand.substring(idx + 1);
@@ -444,6 +451,7 @@ class LibraryFolderDeleter {
                     );
                     if (remaining.isEmpty) {
                       await native115Client.deleteFiles([parent]);
+                      deleted115Paths.add(parent);
                     }
                   } catch (_) {}
                 }
@@ -511,6 +519,10 @@ class LibraryFolderDeleter {
           methodsUsed.add('WebDAV');
         }
       }
+    }
+
+    if (deleted115Paths.isNotEmpty) {
+      await Cloud115MediaSource.invalidateDirScanCacheForPaths(deleted115Paths);
     }
 
     final via = methodsUsed.isEmpty ? '' : '（${methodsUsed.join(' / ')}）';

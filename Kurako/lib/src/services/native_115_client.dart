@@ -301,6 +301,26 @@ class Native115RateLimiter extends ChangeNotifier {
   }
 }
 
+int? _tryParse115Int(Object? v) {
+  if (v is num) return v.toInt();
+  if (v is String) {
+    final s = v.trim();
+    if (s.isEmpty) return null;
+    return int.tryParse(s) ?? double.tryParse(s)?.toInt();
+  }
+  return null;
+}
+
+double? _tryParse115Double(Object? v) {
+  if (v is num) return v.toDouble();
+  if (v is String) {
+    final s = v.trim();
+    if (s.isEmpty) return null;
+    return double.tryParse(s);
+  }
+  return null;
+}
+
 /// Checks HTTP status / raw response text / decoded JSON for 115 risk-control
 /// (`405`, `429`, `911`, captcha) or session expiry (`990001`, `99`).
 /// Throws [Native115RiskCooldownException] or [Native115AuthExpiredException]
@@ -333,9 +353,9 @@ void detect115RiskOrAuthError({
   if (decoded == null) return;
 
   final errno =
-      (decoded['errno'] as num?)?.toInt() ??
-      (decoded['errNo'] as num?)?.toInt() ??
-      (decoded['errcode'] as num?)?.toInt() ??
+      _tryParse115Int(decoded['errno']) ??
+      _tryParse115Int(decoded['errNo']) ??
+      _tryParse115Int(decoded['errcode']) ??
       0;
   final errText =
       (decoded['error'] ?? decoded['error_msg'] ?? decoded['msg'] ?? '')
@@ -641,7 +661,7 @@ List<CloudFileEntry> parse115FileEntries(
     final isDir = fid.isEmpty;
     final id = isDir ? cid : fid;
     if (id.isEmpty) continue;
-    final size = (raw['s'] as num?)?.toInt() ?? 0;
+    final size = _tryParse115Int(raw['s']) ?? 0;
     final pickCode = (raw['pc'] ?? '').toString().trim();
     final modifiedAt = int.tryParse((raw['te'] ?? raw['t'] ?? '').toString()) ?? 0;
     final fullPath = normParent == '/' ? '/$name' : '$normParent/$name';
@@ -673,7 +693,7 @@ CloudOfflineListResult parse115OfflineTaskList(Map<String, dynamic> decoded) {
   final tasks = <CloudOfflineTask>[];
   for (final raw in rawTasks) {
     if (raw is! Map) continue;
-    final statusCode = (raw['status'] as num?)?.toInt() ?? 0;
+    final statusCode = _tryParse115Int(raw['status']) ?? 0;
     final status = switch (statusCode) {
       2 => CloudOfflineTaskStatus.finished,
       1 => CloudOfflineTaskStatus.downloading,
@@ -682,25 +702,25 @@ CloudOfflineListResult parse115OfflineTaskList(Map<String, dynamic> decoded) {
       _ => CloudOfflineTaskStatus.unknown,
     };
     final percent =
-        (raw['percentDone'] as num?)?.toDouble() ??
-        (raw['display_percent'] as num?)?.toDouble() ??
+        _tryParse115Double(raw['percentDone']) ??
+        _tryParse115Double(raw['display_percent']) ??
         (status == CloudOfflineTaskStatus.finished ? 100.0 : 0.0);
     tasks.add(
       CloudOfflineTask(
         name: (raw['name'] ?? '').toString(),
-        size: (raw['size'] as num?)?.toInt() ?? 0,
+        size: _tryParse115Int(raw['size']) ?? 0,
         url: (raw['url'] ?? '').toString(),
         status: status,
         infoHash: (raw['info_hash'] ?? '').toString().toLowerCase(),
         percentDone: percent,
         fileId: (raw['file_id'] ?? '').toString(),
         parentId: (raw['wp_path_id'] ?? '').toString(),
-        peers: (raw['peers'] as num?)?.toInt() ?? 0,
+        peers: _tryParse115Int(raw['peers']) ?? 0,
       ),
     );
   }
-  final quotaRem = (decoded['quota'] as num?)?.toInt();
-  final quotaTot = (decoded['total'] as num?)?.toInt();
+  final quotaRem = _tryParse115Int(decoded['quota']);
+  final quotaTot = _tryParse115Int(decoded['total']);
   final quota = (quotaRem != null && quotaTot != null)
       ? CloudOfflineQuota(remaining: quotaRem, total: quotaTot)
       : null;
@@ -723,7 +743,7 @@ class Native115QrAuth {
       );
     }
     final uid = (data['uid'] ?? '').toString().trim();
-    final time = (data['time'] as num?)?.toInt() ?? 0;
+    final time = _tryParse115Int(data['time']) ?? 0;
     final sign = (data['sign'] ?? '').toString().trim();
     final qrContent = (data['qrcode'] ?? '').toString().trim();
     if (uid.isEmpty || sign.isEmpty) {
@@ -770,7 +790,7 @@ class Native115QrAuth {
       '_': '${DateTime.now().millisecondsSinceEpoch}',
     });
     final decoded = await _getJson(uri, timeout: const Duration(seconds: 35));
-    final code = (decoded['code'] as num?)?.toInt() ?? 0;
+    final code = _tryParse115Int(decoded['code']) ?? 0;
     final msg = (decoded['message'] ?? '').toString().trim();
     if (code == 40199002 || msg.contains('过期') || msg.contains('失效')) {
       return const Native115QrPollResult(
@@ -785,7 +805,7 @@ class Native115QrAuth {
         message: msg,
       );
     }
-    final status = (data['status'] as num?)?.toInt() ?? 0;
+    final status = _tryParse115Int(data['status']) ?? 0;
     final statusMsg = (data['msg'] ?? msg).toString().trim();
     return switch (status) {
       1 => Native115QrPollResult(
@@ -963,6 +983,29 @@ class Native115Client implements CloudOfflineClient {
       _dirCache.clear();
       _downUrlCache.clear();
       _offlineSignCache = null;
+    }
+  }
+
+  static void invalidateDirCacheForPaths(Iterable<String> rawPaths) {
+    for (final raw in rawPaths) {
+      final norm = MagnetOfflineConfig.normalizeCloudPath(raw);
+      if (norm.isEmpty) continue;
+      final lower = norm.toLowerCase();
+      final prefix = norm == '/' ? '/' : '$lower/';
+      _dirCache.removeWhere(
+        (k, _) => k.toLowerCase() == lower || k.toLowerCase().startsWith(prefix),
+      );
+      _pathCidCache.removeWhere(
+        (k, _) => k.toLowerCase() == lower || k.toLowerCase().startsWith(prefix),
+      );
+      // Also invalidate every ancestor directory so parent listings refresh.
+      var cur = norm;
+      while (cur != '/') {
+        final idx = cur.lastIndexOf('/');
+        cur = idx <= 0 ? '/' : cur.substring(0, idx);
+        final curLower = cur.toLowerCase();
+        _dirCache.removeWhere((k, _) => k.toLowerCase() == curLower);
+      }
     }
   }
 
@@ -1145,7 +1188,7 @@ class Native115Client implements CloudOfflineClient {
     });
     final decoded = await _requestJson(uri);
     final sign = (decoded['sign'] ?? '').toString().trim();
-    final time = (decoded['time'] as num?)?.toInt() ?? 0;
+    final time = _tryParse115Int(decoded['time']) ?? 0;
     if (decoded['state'] != true || sign.isEmpty || time <= 0) {
       throw CloudOfflineException(
         '获取 115 离线签名失败：${decoded['error'] ?? decoded['msg'] ?? '请检查登录状态'}',
@@ -1177,7 +1220,7 @@ class Native115Client implements CloudOfflineClient {
     final userName = (data['user_name'] ?? '').toString().trim();
     final cookieUid = extract115UidFromCookie(_cookie);
     final uid = cookieUid.isNotEmpty ? cookieUid : userName;
-    final vip = ((data['vip'] as num?)?.toInt() ?? 0) > 0;
+    final vip = (_tryParse115Int(data['vip']) ?? 0) > 0;
     final space = await _requestJson(
       Uri.https('115.com', '/', {
         'ct': 'offline',
@@ -1186,7 +1229,7 @@ class Native115Client implements CloudOfflineClient {
       }),
     );
     final sign = (space['sign'] ?? '').toString().trim();
-    final time = (space['time'] as num?)?.toInt() ?? 0;
+    final time = _tryParse115Int(space['time']) ?? 0;
     if (space['state'] == true && sign.isNotEmpty && time > 0) {
       _offlineSignCache = (
         sign: sign,
@@ -1336,8 +1379,8 @@ class Native115Client implements CloudOfflineClient {
         Uri.https('webapi.115.com', '/files', query),
       );
       final errNo =
-          (decoded['errNo'] as num?)?.toInt() ??
-          (decoded['errno'] as num?)?.toInt() ??
+          _tryParse115Int(decoded['errNo']) ??
+          _tryParse115Int(decoded['errno']) ??
           0;
       // 20130827 indicates natural-sort order is enabled on this directory;
       // 115 serves those directories from aps.115.com/natsort/files.php.
@@ -1353,7 +1396,7 @@ class Native115Client implements CloudOfflineClient {
       }
       final rows = decoded['data'] as List? ?? const [];
       allRows.addAll(rows);
-      final count = (decoded['count'] as num?)?.toInt() ?? allRows.length;
+      final count = _tryParse115Int(decoded['count']) ?? allRows.length;
       offset += rows.length;
       if (rows.length < pageSize || offset >= count) break;
     }
@@ -1393,8 +1436,8 @@ class Native115Client implements CloudOfflineClient {
         formBody: {'pid': parentCid, 'cname': seg},
       );
       final errNo =
-          (decoded['errno'] as num?)?.toInt() ??
-          (decoded['errNo'] as num?)?.toInt() ??
+          _tryParse115Int(decoded['errno']) ??
+          _tryParse115Int(decoded['errNo']) ??
           0;
       if (decoded['state'] == true) {
         final newCid =
@@ -1452,8 +1495,8 @@ class Native115Client implements CloudOfflineClient {
       return;
     }
     final errCode =
-        (decoded['errcode'] as num?)?.toInt() ??
-        (decoded['errno'] as num?)?.toInt() ??
+        _tryParse115Int(decoded['errcode']) ??
+        _tryParse115Int(decoded['errno']) ??
         0;
     final errMsg =
         (decoded['error_msg'] ?? decoded['error'] ?? decoded['msg'] ?? '')
@@ -1492,7 +1535,7 @@ class Native115Client implements CloudOfflineClient {
       final parsed = parse115OfflineTaskList(decoded);
       quota ??= parsed.quota;
       allTasks.addAll(parsed.tasks);
-      final pageCount = (decoded['page_count'] as num?)?.toInt() ?? 1;
+      final pageCount = _tryParse115Int(decoded['page_count']) ?? 1;
       if (page >= pageCount || parsed.tasks.isEmpty) break;
     }
     return CloudOfflineListResult(tasks: allTasks, quota: quota);
@@ -1701,6 +1744,7 @@ class Native115Client implements CloudOfflineClient {
     for (final p in parentPaths) {
       _invalidatePathCache(p);
     }
+    invalidateDirCacheForPaths(paths);
   }
 
   Future<void> _deleteIds({

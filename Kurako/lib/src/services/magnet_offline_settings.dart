@@ -87,6 +87,7 @@ class MagnetOfflineConfig {
     this.seasonSubfolder = false,
     this.folderNameTemplate = r'${title}',
     this.separateOvaDir = false,
+    this.tvSubPath = '',
     this.ovaRootPath = '',
     this.keepOnlyVideoAndSubtitle = true,
     this.keepFontArchives = false,
@@ -102,6 +103,7 @@ class MagnetOfflineConfig {
     this.renameTemplate = r'${title} S${seasonFormat}E${episodeFormat}',
     this.movieRenameTemplate = r'${title} (${year})',
     this.renameSubtitlesWithVideo = true,
+    this.showUnknownSubgroup = true,
     this.stripYearAndIdsFromTitle = true,
     this.skipHalfEpisodes = false,
     this.maxFileNameLength = 120,
@@ -124,6 +126,7 @@ class MagnetOfflineConfig {
   final bool seasonSubfolder;
   final String folderNameTemplate;
   final bool separateOvaDir;
+  final String tvSubPath;
   final String ovaRootPath;
 
   // File stripping & retention
@@ -143,6 +146,7 @@ class MagnetOfflineConfig {
   final String renameTemplate;
   final String movieRenameTemplate;
   final bool renameSubtitlesWithVideo;
+  final bool showUnknownSubgroup;
   final bool stripYearAndIdsFromTitle;
   final bool skipHalfEpisodes;
   final int maxFileNameLength;
@@ -160,6 +164,41 @@ class MagnetOfflineConfig {
   String get activeTargetRootPath => normalizeCloudPath(native115TargetRootPath);
 
   String get activeStagingPath => normalizeCloudPath(native115StagingPath);
+
+  String get effectiveTvRootPath => separateOvaDir
+      ? resolveCategoryDir(activeTargetRootPath, tvSubPath)
+      : activeTargetRootPath;
+
+  String get effectiveMovieRootPath => separateOvaDir
+      ? resolveCategoryDir(activeTargetRootPath, ovaRootPath)
+      : activeTargetRootPath;
+
+  String resolveEffectiveSubgroup(String rawSubgroup) {
+    final trimmed = rawSubgroup.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+    return showUnknownSubgroup ? '未知字幕组' : '';
+  }
+
+  static String stripLegacyCloudMountPrefix(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final norm = normalizeCloudPath(trimmed);
+    final match = RegExp(r'^/(115open|115)(?:/(.*))?$', caseSensitive: false)
+        .firstMatch(norm);
+    if (match == null) return norm;
+    final rest = (match.group(2) ?? '').trim();
+    return rest.isEmpty ? '/' : normalizeCloudPath('/$rest');
+  }
+
+  static String resolveCategoryDir(String rootPath, String subOrAbs) {
+    final normRoot = normalizeCloudPath(rootPath);
+    final trimmed = subOrAbs.trim().replaceAll('\\', '/');
+    if (trimmed.isEmpty) return normRoot;
+    if (trimmed.startsWith('/')) {
+      return normalizeCloudPath(trimmed);
+    }
+    return normalizeCloudPath('$normRoot/$trimmed');
+  }
 
   bool get isActiveChannelConfigured =>
       hasRequired115CookieKeys(native115Cookie);
@@ -199,6 +238,7 @@ class MagnetOfflineConfig {
     bool? seasonSubfolder,
     String? folderNameTemplate,
     bool? separateOvaDir,
+    String? tvSubPath,
     String? ovaRootPath,
     bool? keepOnlyVideoAndSubtitle,
     bool? keepFontArchives,
@@ -214,6 +254,7 @@ class MagnetOfflineConfig {
     String? renameTemplate,
     String? movieRenameTemplate,
     bool? renameSubtitlesWithVideo,
+    bool? showUnknownSubgroup,
     bool? stripYearAndIdsFromTitle,
     bool? skipHalfEpisodes,
     int? maxFileNameLength,
@@ -234,6 +275,7 @@ class MagnetOfflineConfig {
       seasonSubfolder: seasonSubfolder ?? this.seasonSubfolder,
       folderNameTemplate: folderNameTemplate ?? this.folderNameTemplate,
       separateOvaDir: separateOvaDir ?? this.separateOvaDir,
+      tvSubPath: tvSubPath ?? this.tvSubPath,
       ovaRootPath: ovaRootPath ?? this.ovaRootPath,
       keepOnlyVideoAndSubtitle:
           keepOnlyVideoAndSubtitle ?? this.keepOnlyVideoAndSubtitle,
@@ -254,6 +296,7 @@ class MagnetOfflineConfig {
       movieRenameTemplate: movieRenameTemplate ?? this.movieRenameTemplate,
       renameSubtitlesWithVideo:
           renameSubtitlesWithVideo ?? this.renameSubtitlesWithVideo,
+      showUnknownSubgroup: showUnknownSubgroup ?? this.showUnknownSubgroup,
       stripYearAndIdsFromTitle:
           stripYearAndIdsFromTitle ?? this.stripYearAndIdsFromTitle,
       skipHalfEpisodes: skipHalfEpisodes ?? this.skipHalfEpisodes,
@@ -276,6 +319,7 @@ class MagnetOfflineConfig {
     'seasonSubfolder': false,
     'folderNameTemplate': folderNameTemplate,
     'separateOvaDir': separateOvaDir,
+    'tvSubPath': tvSubPath,
     'ovaRootPath': ovaRootPath,
     'keepOnlyVideoAndSubtitle': keepOnlyVideoAndSubtitle,
     'keepFontArchives': keepFontArchives,
@@ -291,6 +335,7 @@ class MagnetOfflineConfig {
     'renameTemplate': renameTemplate,
     'movieRenameTemplate': movieRenameTemplate,
     'renameSubtitlesWithVideo': renameSubtitlesWithVideo,
+    'showUnknownSubgroup': showUnknownSubgroup,
     'stripYearAndIdsFromTitle': stripYearAndIdsFromTitle,
     'skipHalfEpisodes': skipHalfEpisodes,
     'maxFileNameLength': maxFileNameLength,
@@ -332,19 +377,64 @@ class MagnetOfflineConfig {
               ? r'${title}/Season ${seasonFormat}'
               : r'${title}');
 
+    final rawTarget = stripLegacyCloudMountPrefix(
+      json['native115TargetRootPath']?.toString() ?? '/动画区/追番库',
+    );
+    final rawStaging = stripLegacyCloudMountPrefix(
+      json['native115StagingPath']?.toString() ?? '/动画区/暂存区',
+    );
+    final rawOva = (json['ovaRootPath']?.toString() ?? '').trim();
+    final cleanOva =
+        rawOva.isEmpty ? '' : stripLegacyCloudMountPrefix(rawOva);
+    final sep = json['separateOvaDir'] as bool? ?? false;
+
+    var migratedTarget = rawTarget.isEmpty ? '/动画区/追番库' : rawTarget;
+    var migratedTvSub = '';
+    var migratedOva = cleanOva;
+
+    if (!json.containsKey('tvSubPath')) {
+      if (sep) {
+        final segs = migratedTarget
+            .split('/')
+            .where((s) => s.isNotEmpty)
+            .toList();
+        if (segs.length >= 2 &&
+            RegExp(
+              r'^(tv|tv版|tv动画|连载|番剧)$',
+              caseSensitive: false,
+            ).hasMatch(segs.last)) {
+          migratedTvSub = segs.removeLast();
+          migratedTarget = '/${segs.join('/')}';
+        }
+        final targetPrefix = '${migratedTarget.toLowerCase()}/';
+        if (migratedOva.toLowerCase().startsWith(targetPrefix)) {
+          migratedOva = migratedOva.substring(targetPrefix.length).trim();
+        }
+      }
+    } else {
+      final rawTvSub = (json['tvSubPath']?.toString() ?? '').trim();
+      migratedTvSub = rawTvSub.startsWith('/')
+          ? stripLegacyCloudMountPrefix(rawTvSub)
+          : rawTvSub;
+      if (rawOva.startsWith('/')) {
+        migratedOva = cleanOva;
+      } else {
+        migratedOva = rawOva;
+      }
+    }
+
     return MagnetOfflineConfig(
       native115Cookie: native115Cookie,
       native115AppType: json['native115AppType']?.toString() ?? 'tv',
       native115UserName: json['native115UserName']?.toString() ?? '',
-      native115TargetRootPath:
-          json['native115TargetRootPath']?.toString() ?? '/动画区/追番库',
-      native115StagingPath:
-          json['native115StagingPath']?.toString() ?? '/动画区/暂存区',
+      native115TargetRootPath: migratedTarget,
+      native115StagingPath: rawStaging.isEmpty ? '/动画区/暂存区' : rawStaging,
       useStagingFolder: json['useStagingFolder'] as bool? ?? true,
       seasonSubfolder: false,
       folderNameTemplate: migratedFolderTemplate,
-      separateOvaDir: json['separateOvaDir'] as bool? ?? false,
-      ovaRootPath: json['ovaRootPath']?.toString() ?? '',
+      separateOvaDir: sep,
+      tvSubPath: migratedTvSub,
+      ovaRootPath: migratedOva,
       keepOnlyVideoAndSubtitle:
           json['keepOnlyVideoAndSubtitle'] as bool? ?? true,
       keepFontArchives: json['keepFontArchives'] as bool? ?? false,
@@ -372,6 +462,7 @@ class MagnetOfflineConfig {
           : r'${title} (${year})',
       renameSubtitlesWithVideo:
           json['renameSubtitlesWithVideo'] as bool? ?? true,
+      showUnknownSubgroup: json['showUnknownSubgroup'] as bool? ?? true,
       stripYearAndIdsFromTitle:
           json['stripYearAndIdsFromTitle'] as bool? ?? true,
       skipHalfEpisodes: json['skipHalfEpisodes'] as bool? ?? false,
@@ -470,6 +561,7 @@ class MagnetOfflineSettingsService extends ChangeNotifier {
         renameTemplate: defaults.renameTemplate,
         movieRenameTemplate: defaults.movieRenameTemplate,
         renameSubtitlesWithVideo: defaults.renameSubtitlesWithVideo,
+        showUnknownSubgroup: defaults.showUnknownSubgroup,
         stripYearAndIdsFromTitle: defaults.stripYearAndIdsFromTitle,
         skipHalfEpisodes: defaults.skipHalfEpisodes,
         maxFileNameLength: defaults.maxFileNameLength,

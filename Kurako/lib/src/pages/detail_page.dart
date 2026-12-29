@@ -358,6 +358,20 @@ class _DetailPageState extends ConsumerState<DetailPage>
             ),
           ];
 
+          final bangumiIdForRating = anime.bangumiId?.toInt();
+          final detailRating = anime.rating;
+          if (bangumiIdForRating != null &&
+              detailRating != null &&
+              detailRating > 0) {
+            unawaited(
+              BangumiDiscoveryService.instance.syncCachedSubjectRating(
+                subjectId: bangumiIdForRating,
+                rating: detailRating,
+                ratingTotal: anime.ratingTotal?.toInt(),
+              ),
+            );
+          }
+
           if (anime.bangumiId == null) {
             return CustomScrollView(
               controller: _scrollController,
@@ -370,7 +384,11 @@ class _DetailPageState extends ConsumerState<DetailPage>
                   ),
                   sliver: SliverMainAxisGroup(slivers: overviewSlivers),
                 ),
-                const SliverToBoxAdapter(child: SizedBox(height: 96)),
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 112 + MediaQuery.paddingOf(context).bottom,
+                  ),
+                ),
               ],
             );
           }
@@ -499,12 +517,19 @@ class _DetailPageState extends ConsumerState<DetailPage>
         heroHeight: expandedHeight + MediaQuery.paddingOf(context).top,
         background: CoverHeroDetailBoundary(
           top: MediaQuery.paddingOf(context).top + kToolbarHeight,
-          child: CoverHeaderHero(
-            anime: anime,
-            heroTag: widget.coverHeroTag,
-            topInset: MediaQuery.paddingOf(context).top + kToolbarHeight,
-            layoutHeight: expandedHeight + MediaQuery.paddingOf(context).top,
-            collectionControl: collectionControl,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _collapsed,
+            builder: (_, collapsed, child) => ExcludeSemantics(
+              excluding: collapsed,
+              child: child!,
+            ),
+            child: CoverHeaderHero(
+              anime: anime,
+              heroTag: widget.coverHeroTag,
+              topInset: MediaQuery.paddingOf(context).top + kToolbarHeight,
+              layoutHeight: expandedHeight + MediaQuery.paddingOf(context).top,
+              collectionControl: collectionControl,
+            ),
           ),
         ),
       ),
@@ -1576,12 +1601,14 @@ class _EpisodeNumberBadge extends StatelessWidget {
         children: [
           if (resumable)
             SizedBox.expand(
-              child: CircularProgressIndicator(
-                value: resumeProgress,
-                strokeWidth: 3,
-                strokeCap: StrokeCap.round,
-                color: scheme.primary,
-                backgroundColor: scheme.primary.withValues(alpha: 0.2),
+              child: ExcludeSemantics(
+                child: CircularProgressIndicator(
+                  value: resumeProgress,
+                  strokeWidth: 3,
+                  strokeCap: StrokeCap.round,
+                  color: scheme.primary,
+                  backgroundColor: scheme.primary.withValues(alpha: 0.2),
+                ),
               ),
             ),
           CircleAvatar(
@@ -1688,7 +1715,7 @@ class _EpisodeTile extends ConsumerWidget {
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (episode.isDownloaded)
+                if (episode.isDownloaded) ...[
                   Tooltip(
                     message: '已下载到本地',
                     child: Icon(
@@ -1696,8 +1723,12 @@ class _EpisodeTile extends ConsumerWidget {
                       color: theme.colorScheme.outline,
                     ),
                   ),
-                if (episode.watched)
+                  const SizedBox(width: 4),
+                ],
+                if (episode.watched) ...[
                   Icon(Icons.check_circle, color: theme.colorScheme.primary),
+                  const SizedBox(width: 4),
+                ],
                 IconButton.filledTonal(
                   tooltip: '播放',
                   icon: const Icon(Icons.play_arrow_rounded),

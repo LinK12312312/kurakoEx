@@ -76,6 +76,7 @@ class _FontManagerPageState extends ConsumerState<FontManagerPage> {
         .where((p) => p.isNotEmpty)
         .toList();
     if (paths.isEmpty) {
+      unawaited(FilePicker.clearTemporaryFiles().catchError((_) {}));
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('未能获取所选文件的本地路径，请重试')),
       );
@@ -153,6 +154,7 @@ class _FontManagerPageState extends ConsumerState<FontManagerPage> {
         );
       }
     } finally {
+      unawaited(FilePicker.clearTemporaryFiles().catchError((_) {}));
       if (mounted) setState(() => _importing = false);
     }
   }

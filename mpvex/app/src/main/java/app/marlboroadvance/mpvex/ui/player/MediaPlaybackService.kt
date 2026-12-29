@@ -72,7 +72,17 @@ class MediaPlaybackService :
   private var mediaArtist = ""
   private var paused = false
   private var lastNotificationUpdateTime = 0L
-  private val notificationUpdateIntervalMs = 1000L // Update notification every 1 second
+  private val notificationUpdateIntervalMs = 1000L // Update playback state every 1 second
+
+  private var lastMetaTitle: String? = null
+  private var lastMetaArtist: String? = null
+  private var lastMetaDurationMs: Long = -1L
+  private var lastMetaThumbRef: Bitmap? = null
+
+  private var lastNotifTitle: String? = null
+  private var lastNotifArtist: String? = null
+  private var lastNotifPaused: Boolean? = null
+  private var lastNotifThumbRef: Bitmap? = null
 
   inner class MediaPlaybackBinder : Binder() {
     fun getService() = this@MediaPlaybackService
@@ -136,7 +146,12 @@ class MediaPlaybackService :
     
     paused = MPVLib.getPropertyBoolean("pause") == true
 
-    updateMediaSession()
+    updateMediaMetadataIfChanged(force = true)
+    updatePlaybackState()
+    lastNotifTitle = mediaTitle.ifBlank { "Unknown Video" }
+    lastNotifArtist = mediaArtist
+    lastNotifPaused = paused
+    lastNotifThumbRef = thumbnail
 
     // Always start as foreground service with notification (like YouTube)
     try {
@@ -237,54 +252,103 @@ class MediaPlaybackService :
     sessionToken = mediaSession.sessionToken
   }
 
-  private fun updateMediaSession() {
+  private fun updateMediaMetadataIfChanged(force: Boolean = false) {
+    val title = mediaTitle.ifBlank { "Unknown Video" }
+    val duration = runCatching {
+      MPVLib.getPropertyDouble("duration")?.times(1000)?.toLong()
+    }.getOrNull() ?: 0L
+    val currentThumb = thumbnail
+
+    if (!force &&
+      title == lastMetaTitle &&
+      mediaArtist == lastMetaArtist &&
+      duration == lastMetaDurationMs &&
+      currentThumb === lastMetaThumbRef
+    ) {
+      return
+    }
+
+    val metadataBuilder =
+      MediaMetadataCompat
+        .Builder()
+        .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+        .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, mediaArtist)
+        .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, title)
+        .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration)
+
+    currentThumb?.let {
+      metadataBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it)
+      metadataBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, it)
+    }
+    mediaSession.setMetadata(metadataBuilder.build())
+
+    lastMetaTitle = title
+    lastMetaArtist = mediaArtist
+    lastMetaDurationMs = duration
+    lastMetaThumbRef = currentThumb
+  }
+
+  private fun updatePlaybackState() {
+    val position = runCatching {
+      MPVLib.getPropertyDouble("time-pos")?.times(1000)?.toLong()
+    }.getOrNull() ?: 0L
+
+    val cachedSec = runCatching {
+      MPVLib.getPropertyDouble("demuxer-cache-time")
+    }.getOrNull()
+    val bufferedPosition = if (cachedSec != null && cachedSec > 0.0) {
+      maxOf(position, (cachedSec * 1000.0).toLong())
+    } else {
+      position
+    }
+
+    val state = if (paused) PlaybackStateCompat.STATE_PAUSED else PlaybackStateCompat.STATE_PLAYING
+    val speed = if (paused) {
+      0f
+    } else {
+      runCatching { MPVLib.getPropertyDouble("speed")?.toFloat() }.getOrNull() ?: 1.0f
+    }
+
+    mediaSession.setPlaybackState(
+      PlaybackStateCompat
+        .Builder()
+        .setActions(
+          PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+            PlaybackStateCompat.ACTION_STOP or
+            PlaybackStateCompat.ACTION_SEEK_TO,
+        ).setState(state, position, speed)
+        .setBufferedPosition(bufferedPosition)
+        .build(),
+    )
+  }
+
+  private fun updateNotificationIfChanged(force: Boolean = false) {
+    val title = mediaTitle.ifBlank { "Unknown Video" }
+    val currentThumb = thumbnail
+    if (!force &&
+      title == lastNotifTitle &&
+      mediaArtist == lastNotifArtist &&
+      paused == lastNotifPaused &&
+      currentThumb === lastNotifThumbRef
+    ) {
+      return
+    }
+    updateNotification()
+    lastNotifTitle = title
+    lastNotifArtist = mediaArtist
+    lastNotifPaused = paused
+    lastNotifThumbRef = currentThumb
+  }
+
+  private fun updateMediaSession(force: Boolean = false) {
     try {
-      // Ensure we have valid media title
-      val title = mediaTitle.ifBlank { "Unknown Video" }
-      
-      // Update metadata
-      val duration = runCatching { 
-        MPVLib.getPropertyDouble("duration")?.times(1000)?.toLong() 
-      }.getOrNull() ?: 0L
-      
-      val metadataBuilder =
-        MediaMetadataCompat
-          .Builder()
-          .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-          .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, mediaArtist)
-          .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, title)
-          .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration)
-
-      thumbnail?.let {
-        metadataBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it)
-        metadataBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, it)
-      }
-      mediaSession.setMetadata(metadataBuilder.build())
-
-      // Update playback state
-      val position = runCatching { 
-        MPVLib.getPropertyDouble("time-pos")?.times(1000)?.toLong() 
-      }.getOrNull() ?: 0L
-      
-      val state = if (paused) PlaybackStateCompat.STATE_PAUSED else PlaybackStateCompat.STATE_PLAYING
-
-      mediaSession.setPlaybackState(
-        PlaybackStateCompat
-          .Builder()
-          .setActions(
-            PlaybackStateCompat.ACTION_PLAY or
-              PlaybackStateCompat.ACTION_PAUSE or
-              PlaybackStateCompat.ACTION_PLAY_PAUSE or
-              PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-              PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-              PlaybackStateCompat.ACTION_STOP or
-              PlaybackStateCompat.ACTION_SEEK_TO,
-          ).setState(state, position, 1.0f)
-          .build(),
-      )
-
-      // Update notification
-      updateNotification()
+      updateMediaMetadataIfChanged(force)
+      updatePlaybackState()
+      updateNotificationIfChanged(force)
     } catch (e: Exception) {
       Log.e(TAG, "Error updating MediaSession", e)
     }
@@ -407,11 +471,18 @@ class MediaPlaybackService :
     value: Double,
   ) {
     if (property == "time-pos") {
-      // Throttle notification updates to avoid excessive updates
+      // Throttle playback state updates to avoid excessive binder traffic
       val currentTime = System.currentTimeMillis()
       if (currentTime - lastNotificationUpdateTime >= notificationUpdateIntervalMs) {
         lastNotificationUpdateTime = currentTime
-        updateMediaSession()
+        try {
+          updatePlaybackState()
+          if (lastMetaDurationMs <= 0L) {
+            updateMediaMetadataIfChanged()
+          }
+        } catch (e: Exception) {
+          Log.e(TAG, "Error updating playback state", e)
+        }
       }
     }
   }
@@ -433,6 +504,8 @@ class MediaPlaybackService :
       Log.d(TAG, "Service destroyed")
 
       isServiceRunning = false
+      lastMetaThumbRef = null
+      lastNotifThumbRef = null
       
       // Remove MPV observer safely
       try {

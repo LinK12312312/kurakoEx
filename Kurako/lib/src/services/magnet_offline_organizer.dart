@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'bangumi_discovery_service.dart';
 import 'cloud_offline_client.dart';
 import 'magnet_offline_settings.dart';
+import 'media_source.dart';
 
 const Set<String> kVideoExtensions = {
   '.mkv',
@@ -751,7 +752,7 @@ OrganizationPlan planOrganization({
         quarter: airMeta.quarter,
         season: season,
         episode: useMovieTemplate ? null : ep,
-        subgroup: subgroup,
+        subgroup: config.resolveEffectiveSubgroup(subgroup),
         resolution: resolution,
         maxLength: config.maxFileNameLength,
       );
@@ -1583,7 +1584,22 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
     );
   }
 
-  void _upsertTask(OfflineQueueTask task) {
+  final Set<String> _removedTaskIds = <String>{};
+
+  bool _isTaskRemoved(String id) =>
+      _removedTaskIds.contains(id) || !_tasks.any((t) => t.id == id);
+
+  @visibleForTesting
+  void debugInsertTaskForTest(OfflineQueueTask task) => _insertNewTask(task);
+
+  @visibleForTesting
+  void debugUpsertTaskForTest(OfflineQueueTask task) => _upsertTask(task);
+
+  @visibleForTesting
+  bool debugIsTaskRemovedForTest(String id) => _isTaskRemoved(id);
+
+  void _insertNewTask(OfflineQueueTask task) {
+    _removedTaskIds.remove(task.id);
     final idx = _tasks.indexWhere((t) => t.id == task.id);
     if (idx >= 0) {
       _tasks[idx] = task;
@@ -1594,13 +1610,29 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
     unawaited(_persistQueue());
   }
 
+  void _upsertTask(OfflineQueueTask task) {
+    if (_removedTaskIds.contains(task.id)) return;
+    final idx = _tasks.indexWhere((t) => t.id == task.id);
+    if (idx < 0) return;
+    _tasks[idx] = task;
+    notifyListeners();
+    unawaited(_persistQueue());
+  }
+
   Future<void> removeQueueTask(String id) async {
+    _removedTaskIds.add(id);
     _tasks.removeWhere((t) => t.id == id);
     notifyListeners();
     await _persistQueue();
   }
 
   Future<void> clearFinishedTasks() async {
+    for (final t in _tasks) {
+      if (t.status == OfflineQueueStatus.completed ||
+          t.status == OfflineQueueStatus.failed) {
+        _removedTaskIds.add(t.id);
+      }
+    }
     _tasks.removeWhere(
       (t) =>
           t.status == OfflineQueueStatus.completed ||
@@ -1656,16 +1688,12 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
       season: season,
       year: airMeta.year,
       quarter: airMeta.quarter,
-      subgroup: subgroup,
+      subgroup: config.resolveEffectiveSubgroup(subgroup),
       resolution: resolution,
     );
-    final useOvaRoot =
-        mediaKind != OfflineMediaKind.tv &&
-        config.separateOvaDir &&
-        config.ovaRootPath.trim().isNotEmpty;
-    final base = useOvaRoot
-        ? MagnetOfflineConfig.normalizeCloudPath(config.ovaRootPath)
-        : config.activeTargetRootPath;
+    final base = mediaKind != OfflineMediaKind.tv
+        ? config.effectiveMovieRootPath
+        : config.effectiveTvRootPath;
     return MagnetOfflineConfig.normalizeCloudPath('$base/$relative');
   }
 
@@ -1893,18 +1921,20 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
       createdAt: now,
       updatedAt: now,
     );
-    _upsertTask(task);
+    _insertNewTask(task);
     onProgress?.call(task);
 
     final client = createCloudOfflineClient(config);
     try {
       await client.ensureDirectory(workDir);
+      if (_isTaskRemoved(task.id)) return task;
       await addOfflineDownloadWithDuplicateRetry(
         client: client,
         magnetUri: magnetUri,
         toFolder: workDir,
         infoHash: infoHash,
         onDuplicateClearing: (statusMessage) {
+          if (_isTaskRemoved(task.id)) return;
           task = task.copyWith(
             status: OfflineQueueStatus.submitting,
             statusMessage: statusMessage,
@@ -1913,6 +1943,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
           onProgress?.call(task);
         },
       );
+      if (_isTaskRemoved(task.id)) return task;
       task = task.copyWith(
         status: OfflineQueueStatus.downloading,
         statusMessage: '已提交至 ${config.channelLabel}，等待云端离线完成（最多轮询 60 秒）...',
@@ -1947,7 +1978,8 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
     final candidates = <String>[
       if (config.useStagingFolder) config.activeStagingPath,
       config.activeTargetRootPath,
-      config.ovaRootPath,
+      config.effectiveTvRootPath,
+      config.effectiveMovieRootPath,
     ];
     final samplePath = candidates.firstWhere(
       (p) => p.trim().isNotEmpty,
@@ -2025,6 +2057,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
     final mountRoot = cloudMountRootOf(current.workDir);
 
     while (true) {
+      if (_isTaskRemoved(current.id)) return current;
       // Check 115 offline task status FIRST (from mount root) so partially
       // flushed large batches never trigger premature organization/cleanup.
       CloudOfflineTask? match;
@@ -2083,6 +2116,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
             (match.status != CloudOfflineTaskStatus.finished &&
                 match.percentDone < 100);
         if (stillDownloading) {
+          if (_isTaskRemoved(current.id)) return current;
           current = current.copyWith(
             status: OfflineQueueStatus.downloading,
             progress: match.percentDone,
@@ -2101,14 +2135,17 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
             return current;
           }
           await Future<void>.delayed(pollDelay);
+          if (_isTaskRemoved(current.id)) return current;
           continue;
         }
       }
 
+      if (_isTaskRemoved(current.id)) return current;
       List<CloudFileEntry> entries = const [];
       try {
         entries = await client.listFiles(current.workDir, forceRefresh: true);
       } catch (_) {}
+      if (_isTaskRemoved(current.id)) return current;
 
       if (entries.isNotEmpty) {
         break;
@@ -2124,9 +2161,11 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
         return current;
       }
       await Future<void>.delayed(pollDelay);
+      if (_isTaskRemoved(current.id)) return current;
     }
 
     try {
+      if (_isTaskRemoved(current.id)) return current;
       current = current.copyWith(
         status: OfflineQueueStatus.organizing,
         statusMessage: '云端离线已完成，正在确认全部文件同步稳定...',
@@ -2139,6 +2178,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
         current.workDir,
         config: config,
       );
+      if (_isTaskRemoved(current.id)) return current;
       if (allFiles.isEmpty) {
         current = current.copyWith(
           status: OfflineQueueStatus.downloading,
@@ -2153,14 +2193,17 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
       // before moving files or deleting the staging directory.
       var stable = false;
       for (var pass = 0; pass < 3; pass++) {
+        if (_isTaskRemoved(current.id)) return current;
         final count1 = allFiles.length;
         final bytes1 = allFiles.fold<int>(0, (sum, f) => sum + f.size);
         await Future<void>.delayed(const Duration(seconds: 3));
+        if (_isTaskRemoved(current.id)) return current;
         final snapshot2 = await _listRecursively(
           client,
           current.workDir,
           config: config,
         );
+        if (_isTaskRemoved(current.id)) return current;
         final count2 = snapshot2.length;
         final bytes2 = snapshot2.fold<int>(0, (sum, f) => sum + f.size);
         allFiles = snapshot2;
@@ -2215,6 +2258,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
         onProgress?.call(current);
 
         candidates = await _fetchRelatedSubjectCandidates(current);
+        if (_isTaskRemoved(current.id)) return current;
         drafts = buildMultiSeasonBuckets(
           rawBuckets: rawBuckets,
           candidates: candidates,
@@ -2236,6 +2280,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
           onProgress?.call(current);
 
           candidates = await _fetchRelatedSubjectCandidates(current);
+        if (_isTaskRemoved(current.id)) return current;
           final splitDrafts = tryBuildSplitCourBuckets(
             keptFiles: keptFiles,
             currentSubjectId: current.subjectId,
@@ -2293,6 +2338,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
             candidates,
             mergeSingleDraft: mergeSingleDraft,
           );
+          if (_isTaskRemoved(current.id)) return current;
           if (confirmed == null) {
             current = current.copyWith(
               status: OfflineQueueStatus.downloading,
@@ -2314,6 +2360,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
 
       if (isMultiBucket && chosenBuckets != null) {
         for (final bucket in chosenBuckets) {
+          if (_isTaskRemoved(current.id)) return current;
           current = current.copyWith(
             status: OfflineQueueStatus.organizing,
             statusMessage: '正在入库：${bucket.animeTitle}...',
@@ -2334,6 +2381,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
             sourceRoot: current.useStaging ? current.workDir : null,
             config: config,
           );
+          if (_isTaskRemoved(current.id)) return current;
           await _executeOrganizationPlan(
             client: client,
             config: config,
@@ -2363,6 +2411,7 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
           sourceRoot: current.useStaging ? current.workDir : null,
           config: config,
         );
+        if (_isTaskRemoved(current.id)) return current;
         await _executeOrganizationPlan(
           client: client,
           config: config,
@@ -2427,6 +2476,11 @@ class MagnetOfflineOrganizer extends ChangeNotifier {
       );
       _upsertTask(current);
       onProgress?.call(current);
+
+      final organizedDirs = (chosenBuckets != null && chosenBuckets.isNotEmpty)
+          ? chosenBuckets.map((b) => b.targetDir).toList()
+          : <String>[current.targetDir];
+      await Cloud115MediaSource.invalidateDirScanCacheForPaths(organizedDirs);
 
       if (config.autoScanLibraryAfterOrganize && onOrganizeCompleted != null) {
         unawaited(onOrganizeCompleted());

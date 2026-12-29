@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -9,6 +11,7 @@ import 'bangumi_discovery_home_page.dart';
 import '../services/auto_chase_service.dart';
 import '../services/magnet_offline_settings.dart';
 import '../services/scan_coordinator.dart';
+import '../services/temp_cache_cleaner.dart';
 import '../ui/navigation.dart';
 import '../ui/page_switch_transition.dart';
 import '../widgets/mikan_icon.dart';
@@ -39,6 +42,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   @override
   void initState() {
     super.initState();
+    unawaited(cleanupAppTempCacheOnLaunch());
     _refreshAllMetadataOnce();
     AutoChaseService.instance.maybeAutoCheckOnLaunch(
       onOrganizeCompleted: () async {

@@ -569,6 +569,48 @@ class WebDavMediaSource extends MediaSource {
 /// [Native115Client] with persistent directory-timestamp snapshot caching
 /// (skipping unchanged anime subfolders completely to minimize API calls) and
 /// streams playback through [Native115StreamProxy] with auto-refresh on 403.
+/// Pure helper removing deleted/mutated 115 directory keys (and optionally
+/// their descendants and ancestors) from a persisted cache `dirs` map.
+Set<String> pruneCloud115CacheMapForPaths(
+  Map<String, dynamic> dirsMap,
+  Iterable<String> mutatedPaths, {
+  bool includeAncestors = true,
+}) {
+  final targets = <String>{};
+  final prefixes = <String>{};
+  final ancestors = <String>{};
+
+  for (final raw in mutatedPaths) {
+    final norm = MagnetOfflineConfig.normalizeCloudPath(raw);
+    if (norm.isEmpty) continue;
+    final lower = norm.toLowerCase();
+    targets.add(lower);
+    prefixes.add(norm == '/' ? '/' : '$lower/');
+    if (includeAncestors) {
+      var cur = norm;
+      while (cur != '/') {
+        final idx = cur.lastIndexOf('/');
+        cur = idx <= 0 ? '/' : cur.substring(0, idx);
+        ancestors.add(cur.toLowerCase());
+      }
+    }
+  }
+
+  final removed = <String>{};
+  for (final key in List<String>.of(dirsMap.keys)) {
+    final kl = MagnetOfflineConfig.normalizeCloudPath(key).toLowerCase();
+    final shouldDrop =
+        targets.contains(kl) ||
+        ancestors.contains(kl) ||
+        prefixes.any((p) => kl.startsWith(p));
+    if (shouldDrop) {
+      dirsMap.remove(key);
+      removed.add(key);
+    }
+  }
+  return removed;
+}
+
 class Cloud115MediaSource extends MediaSource {
   Cloud115MediaSource({this.incremental = true});
 
@@ -599,9 +641,43 @@ class Cloud115MediaSource extends MediaSource {
     return cookie;
   }
 
-  Future<File> _scanCacheFile() async {
+  static Future<File> _scanCacheFile() async {
     final dir = await getApplicationSupportDirectory();
     return File(p.join(dir.path, 'cloud115_scan_cache_v1.json'));
+  }
+
+  /// Removes deleted or mutated 115 directory keys from both the in-memory
+  /// `Native115Client` cache and the persistent disk scan/subtitle caches.
+  static Future<void> invalidateDirScanCacheForPaths(
+    Iterable<String> cloudPaths,
+  ) async {
+    final list = cloudPaths.toList();
+    if (list.isEmpty) return;
+    Native115Client.invalidateDirCacheForPaths(list);
+
+    Future<void> pruneFile(
+      File file, {
+      required bool includeAncestors,
+    }) async {
+      try {
+        if (!await file.exists()) return;
+        final decoded = jsonDecode(await file.readAsString());
+        if (decoded is! Map<String, dynamic>) return;
+        final dirs = decoded['dirs'];
+        if (dirs is! Map<String, dynamic>) return;
+        final removed = pruneCloud115CacheMapForPaths(
+          dirs,
+          list,
+          includeAncestors: includeAncestors,
+        );
+        if (removed.isNotEmpty) {
+          await file.writeAsString(jsonEncode(decoded), flush: false);
+        }
+      } catch (_) {}
+    }
+
+    await pruneFile(await _scanCacheFile(), includeAncestors: true);
+    await pruneFile(await _subtitleCacheFile(), includeAncestors: false);
   }
 
   static Future<File> _subtitleCacheFile() async {
@@ -761,9 +837,10 @@ class Cloud115MediaSource extends MediaSource {
     } catch (_) {}
   }
 
-  Future<Map<String, ({int modifiedAt, List<ScannedFile> files})>>
+  Future<Map<String, ({int modifiedAt, bool hasSubdirs, List<ScannedFile> files})>>
   _loadDirCache(String ownerUid) async {
-    final result = <String, ({int modifiedAt, List<ScannedFile> files})>{};
+    final result =
+        <String, ({int modifiedAt, bool hasSubdirs, List<ScannedFile> files})>{};
     try {
       final file = await _scanCacheFile();
       if (!await file.exists()) return result;
@@ -776,6 +853,9 @@ class Cloud115MediaSource extends MediaSource {
         final raw = entry.value;
         if (raw is! Map) continue;
         final modAt = (raw['modified_at'] as num?)?.toInt() ?? 0;
+        final hasSubdirs = raw['has_subdirs'] is bool
+            ? raw['has_subdirs'] as bool
+            : true;
         final rawFiles = raw['files'] as List? ?? const [];
         final files = <ScannedFile>[];
         for (final rf in rawFiles) {
@@ -789,7 +869,11 @@ class Cloud115MediaSource extends MediaSource {
             ),
           );
         }
-        result[entry.key.toString()] = (modifiedAt: modAt, files: files);
+        result[entry.key.toString()] = (
+          modifiedAt: modAt,
+          hasSubdirs: hasSubdirs,
+          files: files,
+        );
       }
     } catch (_) {}
     return result;
@@ -797,7 +881,8 @@ class Cloud115MediaSource extends MediaSource {
 
   Future<void> _saveDirCache(
     String ownerUid,
-    Map<String, ({int modifiedAt, List<ScannedFile> files})> cache,
+    Map<String, ({int modifiedAt, bool hasSubdirs, List<ScannedFile> files})>
+    cache,
   ) async {
     try {
       final file = await _scanCacheFile();
@@ -808,6 +893,7 @@ class Cloud115MediaSource extends MediaSource {
           for (final entry in cache.entries)
             entry.key: {
               'modified_at': entry.value.modifiedAt,
+              'has_subdirs': entry.value.hasSubdirs,
               'files': [
                 for (final f in entry.value.files)
                   {
@@ -885,7 +971,8 @@ class Cloud115MediaSource extends MediaSource {
 
     final client = Native115Client(cookie: cookie);
     final cache = await _loadDirCache(ownerUid);
-    final nextCache = <String, ({int modifiedAt, List<ScannedFile> files})>{};
+    final nextCache =
+        <String, ({int modifiedAt, bool hasSubdirs, List<ScannedFile> files})>{};
     final subtitleUpdates =
         <
           String,
@@ -907,6 +994,7 @@ class Cloud115MediaSource extends MediaSource {
           depth > 0 &&
           knownModifiedAt > 0 &&
           cached != null &&
+          !cached.hasSubdirs &&
           cached.modifiedAt == knownModifiedAt) {
         nextCache[dirPath] = cached;
         return cached.files;
@@ -914,17 +1002,19 @@ class Cloud115MediaSource extends MediaSource {
 
       final entries = await client.listFiles(
         dirPath,
-        forceRefresh: depth == 0 && !incremental,
+        forceRefresh: true,
       );
       final collected = <ScannedFile>[];
       final dirSubs = <({String name, String pickCode})>[];
       var dirVideoCount = 0;
+      var hasSubdirs = false;
       for (final entry in entries) {
         if (isCancelled?.call() == true) {
           throw const _SafScanCancelled();
         }
         if (entry.isDirectory) {
           if (depth >= maxDepth || _shouldSkipDir(entry.name, rules)) continue;
+          hasSubdirs = true;
           final childRel = relPrefix.isEmpty
               ? entry.name
               : '$relPrefix/${entry.name}';
@@ -961,17 +1051,31 @@ class Cloud115MediaSource extends MediaSource {
         );
       }
       if (knownModifiedAt > 0) {
-        nextCache[dirPath] = (modifiedAt: knownModifiedAt, files: collected);
+        nextCache[dirPath] = (
+          modifiedAt: knownModifiedAt,
+          hasSubdirs: hasSubdirs,
+          files: collected,
+        );
       }
       return collected;
     }
 
     final files = await walkDir(rootPath, '', 0, 0);
     out.addAll(files);
-    // Keep snapshots for any other folders under the same 115 account.
-    final mergedCache = Map<String, ({int modifiedAt, List<ScannedFile> files})>.of(
-      cache,
-    )..addAll(nextCache);
+    // Prune stale entries under the scanned rootPath so deleted folders never
+    // remain in the persistent disk cache. Keep snapshots for other mounts.
+    final rootLower = MagnetOfflineConfig.normalizeCloudPath(rootPath)
+        .toLowerCase();
+    final rootPrefix = rootLower == '/' ? '/' : '$rootLower/';
+    final mergedCache =
+        Map<String, ({int modifiedAt, bool hasSubdirs, List<ScannedFile> files})>.of(
+          cache,
+        )
+          ..removeWhere((k, _) {
+            final kl = MagnetOfflineConfig.normalizeCloudPath(k).toLowerCase();
+            return kl == rootLower || kl.startsWith(rootPrefix);
+          })
+          ..addAll(nextCache);
     await _saveDirCache(ownerUid, mergedCache);
     if (subtitleUpdates.isNotEmpty) {
       await saveCachedDirSubtitles(ownerUid, subtitleUpdates);

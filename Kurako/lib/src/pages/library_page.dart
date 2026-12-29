@@ -699,8 +699,17 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       messenger
         ..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(summary)));
+      final allCloud115 =
+          plan.targets.isNotEmpty &&
+          plan.targets.every((t) => t.kind == DeletionSourceKind.cloud115);
       unawaited(
-        ref.read(scanCoordinatorProvider.notifier).start(incremental: true),
+        ref
+            .read(scanCoordinatorProvider.notifier)
+            .start(
+              incremental: true,
+              preferredCloudPath:
+                  allCloud115 ? plan.targets.first.rawTarget : null,
+            ),
       );
     } catch (e) {
       if (context.mounted) {

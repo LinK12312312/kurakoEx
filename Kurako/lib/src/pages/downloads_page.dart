@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -452,16 +453,96 @@ class _DownloadsPageState extends ConsumerState<DownloadsPage> {
                           color: cs.onSurfaceVariant,
                         ),
                       ),
-                      if (task.statusMessage.isNotEmpty) ...[
+                      if (task.status == OfflineQueueStatus.failed) ...[
+                        const SizedBox(height: 6),
+                        Builder(
+                          builder: (ctx) {
+                            final reason = task.statusMessage.trim().isNotEmpty
+                                ? task.statusMessage.trim()
+                                : '离线或整理失败（可点击「继续整理」重试）';
+                            return Material(
+                              color: cs.errorContainer.withValues(alpha: 0.45),
+                              borderRadius: BorderRadius.circular(10),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(10),
+                                onTap: () => showDialog<void>(
+                                  context: ctx,
+                                  builder: (dCtx) => AlertDialog(
+                                    title: const Text('离线/整理失败原因'),
+                                    content: SingleChildScrollView(
+                                      child: SelectableText(reason),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () {
+                                          unawaited(
+                                            Clipboard.setData(
+                                              ClipboardData(text: reason),
+                                            ),
+                                          );
+                                          Navigator.of(dCtx).pop();
+                                          ScaffoldMessenger.of(ctx)
+                                              .showSnackBar(
+                                                const SnackBar(
+                                                  content: Text('已复制失败原因'),
+                                                ),
+                                              );
+                                        },
+                                        child: const Text('复制原因'),
+                                      ),
+                                      FilledButton(
+                                        onPressed: () =>
+                                            Navigator.of(dCtx).pop(),
+                                        child: const Text('关闭'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 8,
+                                  ),
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 1),
+                                        child: Icon(
+                                          Icons.error_outline_rounded,
+                                          size: 16,
+                                          color: cs.error,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          reason,
+                                          maxLines: 3,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.labelSmall
+                                              ?.copyWith(
+                                                color: cs.onErrorContainer,
+                                                height: 1.35,
+                                              ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ] else if (task.statusMessage.isNotEmpty) ...[
                         const SizedBox(height: 4),
                         Text(
                           task.statusMessage,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.labelSmall?.copyWith(
-                            color: task.status == OfflineQueueStatus.failed
-                                ? cs.error
-                                : cs.primary,
+                            color: cs.primary,
                           ),
                         ),
                       ],

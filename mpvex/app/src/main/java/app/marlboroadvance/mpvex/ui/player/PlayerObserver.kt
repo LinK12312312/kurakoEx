@@ -53,6 +53,13 @@ class PlayerObserver(
   }
 
   override fun event(eventId: Int, data: MPVNode) {
+    if (eventId == MPVLib.MpvEvent.MPV_EVENT_SHUTDOWN) {
+      activity.onMpvShutdownImmediate()
+      return
+    }
+    if (eventId == MPVLib.MpvEvent.MPV_EVENT_END_FILE) {
+      activity.onMpvEndFileImmediate()
+    }
     if (activity.player.isExiting) return
     activity.runOnUiThread { activity.event(eventId) }
   }

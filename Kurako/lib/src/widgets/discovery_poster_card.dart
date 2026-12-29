@@ -150,8 +150,11 @@ class DiscoveryPosterCard extends StatelessWidget {
   };
 
   String _buildMetaLine() {
-    final score = (item.rating != null && item.rating! > 0)
-        ? '★ ${item.rating!.toStringAsFixed(1)}'
+    final effectiveRating =
+        BangumiDiscoveryService.instance.peekFreshRating(item.id) ??
+        item.rating;
+    final score = (effectiveRating != null && effectiveRating > 0)
+        ? '★ ${effectiveRating.toStringAsFixed(1)}'
         : '暂无评分';
     final year = item.airDate.length >= 4 ? item.airDate.substring(0, 4) : '';
     final status = item.estimateAiringStatus(now);

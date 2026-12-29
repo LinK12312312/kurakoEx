@@ -439,8 +439,6 @@ List<MagnetSearchItem> parseAnimeGardenJson(String rawJson) {
       _ => 'AnimeGarden',
     };
     final meta = parseMagnetTitleMeta(title, size);
-    final pub = raw['publisher'];
-    final pubName = pub is Map ? (pub['name']?.toString() ?? '') : '';
     out.add(
       MagnetSearchItem(
         infoHash: hash,
@@ -448,7 +446,7 @@ List<MagnetSearchItem> parseAnimeGardenJson(String rawJson) {
             ? magnetRaw
             : 'magnet:?xt=urn:btih:$hash',
         title: title,
-        subgroup: meta.subgroup.isNotEmpty ? meta.subgroup : pubName,
+        subgroup: meta.subgroup,
         sizeBytes: size,
         sizeLabel: formatBytes(size),
         seeders: null,
@@ -483,7 +481,6 @@ List<MagnetSearchItem> parseRssItems(
     final nyaaSize = _xmlTagText(body, 'nyaa:size');
     final nyaaSeeders = int.tryParse(_xmlTagText(body, 'nyaa:seeders') ?? '');
     final pubDate = _parseRssDate(_xmlTagText(body, 'pubDate'));
-    final author = _xmlTagText(body, 'author') ?? '';
 
     final hash = normalizeInfoHash(nyaaHash) ??
         extractInfoHashFromText(encUrl) ??
@@ -507,7 +504,7 @@ List<MagnetSearchItem> parseRssItems(
         infoHash: hash,
         magnetUri: magnetUri,
         title: title,
-        subgroup: meta.subgroup.isNotEmpty ? meta.subgroup : author,
+        subgroup: meta.subgroup,
         sizeBytes: sizeBytes,
         sizeLabel: sizeLabel,
         seeders: nyaaSeeders,

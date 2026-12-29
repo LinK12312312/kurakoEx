@@ -1002,19 +1002,22 @@ class BangumiDiscoveryHomePageState extends State<BangumiDiscoveryHomePage> {
                   : Colors.transparent,
               shape: BoxShape.circle,
             ),
-            child: IconButton(
-              tooltip: _nsfwMode ? '退出里番模式' : '切换里番模式',
-              icon: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                child: NsfwModeIcon(
-                  key: ValueKey(_nsfwMode),
-                  active: _nsfwMode,
-                  size: 22,
+            child: Semantics(
+              toggled: _nsfwMode,
+              child: IconButton(
+                tooltip: _nsfwMode ? '当前：里番模式（点击切回表模式）' : '切换里番模式',
+                icon: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  child: NsfwModeIcon(
+                    key: ValueKey(_nsfwMode),
+                    active: _nsfwMode,
+                    size: 22,
+                  ),
                 ),
+                onPressed: _toggleNsfwMode,
               ),
-              onPressed: _toggleNsfwMode,
             ),
           ),
           IconButton(

@@ -145,6 +145,52 @@ bool isAnimeAiringOrUpcoming({
   return status == '连载中' || status == '未开播';
 }
 
+bool patchDiscoveryCacheMapRating(
+  Map<String, dynamic> root, {
+  required int subjectId,
+  required double rating,
+  int? ratingTotal,
+}) {
+  var changed = false;
+
+  void patchList(Object? rawList) {
+    if (rawList is! List) return;
+    for (final entry in rawList) {
+      if (entry is! Map) continue;
+      final id = (entry['id'] as num?)?.toInt();
+      if (id != subjectId) continue;
+      final prevRating = (entry['rating'] as num?)?.toDouble();
+      if (prevRating != rating) {
+        entry['rating'] = rating;
+        changed = true;
+      }
+      if (ratingTotal != null && ratingTotal > 0) {
+        final prevTotal = (entry['rating_total'] as num?)?.toInt();
+        if (prevTotal != ratingTotal) {
+          entry['rating_total'] = ratingTotal;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  final hot = root['hot'];
+  if (hot is Map) patchList(hot['items']);
+
+  final hotNsfw = root['hot_nsfw'];
+  if (hotNsfw is Map) patchList(hotNsfw['items']);
+
+  final calendar = root['calendar'];
+  if (calendar is Map && calendar['days'] is Map) {
+    final days = calendar['days'] as Map;
+    for (final list in days.values) {
+      patchList(list);
+    }
+  }
+
+  return changed;
+}
+
 class DiscoveryAnimeItem {
   const DiscoveryAnimeItem({
     required this.id,
@@ -190,8 +236,10 @@ class DiscoveryAnimeItem {
   );
 
   String formattedMetaLine(DateTime now) {
-    final scoreStr = (rating != null && rating! > 0)
-        ? '★ ${rating!.toStringAsFixed(1)}'
+    final effectiveRating =
+        BangumiDiscoveryService.instance.peekFreshRating(id) ?? rating;
+    final scoreStr = (effectiveRating != null && effectiveRating > 0)
+        ? '★ ${effectiveRating.toStringAsFixed(1)}'
         : '暂无评分';
     final status = estimateAiringStatus(now);
     return '$scoreStr · $status';
@@ -1447,6 +1495,30 @@ class BangumiDiscoveryService {
   /// Notifies Home / Detail listeners when episode-table airing verification
   /// resolves a subject as finished (or updated).
   final ValueNotifier<int> airingStatusRevision = ValueNotifier<int>(0);
+  final Map<int, double> _freshRatingCache = <int, double>{};
+
+  double? peekFreshRating(int subjectId) => _freshRatingCache[subjectId];
+
+  Future<void> syncCachedSubjectRating({
+    required int subjectId,
+    required double? rating,
+    int? ratingTotal,
+    bool persistDisk = true,
+  }) async {
+    if (subjectId <= 0 || rating == null || rating <= 0) return;
+    if (_freshRatingCache[subjectId] == rating) return;
+    _freshRatingCache[subjectId] = rating;
+    airingStatusRevision.value++;
+    if (!persistDisk) return;
+    await _updateCache((root) {
+      patchDiscoveryCacheMapRating(
+        root,
+        subjectId: subjectId,
+        rating: rating,
+        ratingTotal: ratingTotal,
+      );
+    });
+  }
   final Map<int, ({String status, String? endDate, int checkedAtMs})>
   _verifiedAiringCache = {};
   final Set<int> _verifyingAiringIds = {};
@@ -3015,6 +3087,13 @@ class BangumiDiscoveryService {
       if (detailMap != null && (nowMs - updatedAt) < _subjectCacheTtlMs) {
         final parsed = _animeFromCacheMap(detailMap, collection: collection);
         _detailMemCache[subjectId] = parsed;
+        unawaited(
+          syncCachedSubjectRating(
+            subjectId: subjectId,
+            rating: parsed.rating,
+            ratingTotal: parsed.ratingTotal,
+          ),
+        );
         return parsed;
       }
     }
@@ -3056,6 +3135,13 @@ class BangumiDiscoveryService {
     }
 
     _detailMemCache[subjectId] = anime;
+    unawaited(
+      syncCachedSubjectRating(
+        subjectId: subjectId,
+        rating: anime.rating,
+        ratingTotal: anime.ratingTotal,
+      ),
+    );
     _persistSubjectEntry(subjectId, (entry) {
       entry['detail'] = _animeToCacheMap(anime!);
       entry['detail_updated_at_ms'] = DateTime.now().millisecondsSinceEpoch;

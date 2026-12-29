@@ -116,13 +116,21 @@ class PlayerViewModel(
   val currentVolume = MutableStateFlow(host.audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
   private val volumeBoostCap by MPVLib.propInt["volume-max"].collectAsState(viewModelScope)
 
+  @Volatile
+  private var isPollingStopped = false
+  @Volatile
+  private var isFileReady = false
+  private var positionPollingJob: Job? = null
+
   init {
-    // Poll precise position only when playing
-    viewModelScope.launch {
-      while (isActive) {
-        val time = MPVLib.getPropertyDouble("time-pos")
-        if (time != null) {
-          _precisePosition.value = time.toFloat()
+    // Poll precise position only when playing and file is loaded
+    positionPollingJob = viewModelScope.launch {
+      while (isActive && !isPollingStopped) {
+        if (isFileReady) {
+          val time = runCatching { MPVLib.getPropertyDouble("time-pos") }.getOrNull()
+          if (time != null) {
+            _precisePosition.value = time.toFloat()
+          }
         }
         delay(42) // ~24fps updates
       }
@@ -130,13 +138,26 @@ class PlayerViewModel(
 
     // Update precise duration when the integer duration changes (avoid polling)
     viewModelScope.launch {
-      MPVLib.propInt["duration"].collect { _ ->
-        val dur = MPVLib.getPropertyDouble("duration")
-        if (dur != null && dur > 0) {
+      MPVLib.propInt["duration"].collect { durInt ->
+        if (!isPollingStopped && (durInt ?: 0) > 0) {
+          val dur = runCatching { MPVLib.getPropertyDouble("duration") }.getOrNull()
+          if (dur != null && dur > 0) {
             _preciseDuration.value = dur.toFloat()
+          }
         }
       }
     }
+  }
+
+  fun setFileReady(ready: Boolean) {
+    isFileReady = ready
+  }
+
+  fun stopPositionPolling() {
+    isPollingStopped = true
+    isFileReady = false
+    positionPollingJob?.cancel()
+    positionPollingJob = null
   }
 
   val maxVolume = host.audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
@@ -659,10 +680,10 @@ class PlayerViewModel(
           when (savedAspect) {
             VideoAspect.Fit -> {
               MPVLib.setPropertyDouble("panscan", 0.0)
-              MPVLib.setPropertyDouble("video-aspect-override", -1.0)
+              MPVLib.setPropertyString("video-aspect-override", "no")
             }
             VideoAspect.Crop -> {
-              MPVLib.setPropertyDouble("video-aspect-override", -1.0)
+              MPVLib.setPropertyString("video-aspect-override", "no")
               MPVLib.setPropertyDouble("panscan", 1.0)
             }
             VideoAspect.Stretch -> {
@@ -1103,11 +1124,11 @@ class PlayerViewModel(
       VideoAspect.Fit -> {
         // To FIT: Reset both properties to their defaults.
         MPVLib.setPropertyDouble("panscan", 0.0)
-        MPVLib.setPropertyDouble("video-aspect-override", -1.0)
+        MPVLib.setPropertyString("video-aspect-override", "no")
       }
       VideoAspect.Crop -> {
         // To CROP: Reset aspect override first, then set panscan
-        MPVLib.setPropertyDouble("video-aspect-override", -1.0)
+        MPVLib.setPropertyString("video-aspect-override", "no")
         MPVLib.setPropertyDouble("panscan", 1.0)
       }
       VideoAspect.Stretch -> {

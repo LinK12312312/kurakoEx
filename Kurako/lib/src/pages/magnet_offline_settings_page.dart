@@ -420,7 +420,7 @@ class _MagnetOfflineSettingsPageState
       resolution: '1080p',
     );
     return MagnetOfflineConfig.normalizeCloudPath(
-      '${_draft.activeTargetRootPath}/$rel',
+      '${_draft.effectiveTvRootPath}/$rel',
     );
   }
 
@@ -863,22 +863,54 @@ class _MagnetOfflineSettingsPageState
       SettingsGroupCard(
         title: '目录设置',
         children: [
-          _pathPickerTile(
-            label: '追番库根目录',
-            path: _draft.native115TargetRootPath,
-            hint: '/动画区/追番库',
-            enabled: true,
-            onChanged: (picked) => _saveImmediate(
-              override: _collectDraft().copyWith(
-                native115TargetRootPath: picked,
+          _buildMainLibraryRootTile(
+            context,
+            has115Cookie: has115Cookie,
+          ),
+          SwitchListTile(
+            title: const Text('按类型分目录存放（TV / 剧场版）'),
+            subtitle: const Text('在番剧总目录下区分 TV 番剧与剧场版 / OVA'),
+            value: _draft.separateOvaDir,
+            onChanged: (v) {
+              final base = _collectDraft();
+              unawaited(
+                _saveImmediate(
+                  override: base.copyWith(
+                    separateOvaDir: v,
+                    tvSubPath: v && base.tvSubPath.trim().isEmpty
+                        ? 'TV版'
+                        : base.tvSubPath,
+                    ovaRootPath: v && base.ovaRootPath.trim().isEmpty
+                        ? '剧场版'
+                        : base.ovaRootPath,
+                  ),
+                ),
+              );
+            },
+          ),
+          if (_draft.separateOvaDir) ...[
+            _categorySubDirTile(
+              label: 'TV 番剧子目录',
+              rawValue: _draft.tvSubPath,
+              resolvedFullPath: _draft.effectiveTvRootPath,
+              hint: 'TV版（留空则直接使用总目录）',
+              onChanged: (next) => _saveImmediate(
+                override: _collectDraft().copyWith(tvSubPath: next),
               ),
             ),
-          ),
-          if (has115Cookie)
-            _build115LibrarySyncTile(context, _draft.native115TargetRootPath),
+            _categorySubDirTile(
+              label: '剧场版 / OVA 子目录',
+              rawValue: _draft.ovaRootPath,
+              resolvedFullPath: _draft.effectiveMovieRootPath,
+              hint: '剧场版（留空则直接使用总目录）',
+              onChanged: (next) => _saveImmediate(
+                override: _collectDraft().copyWith(ovaRootPath: next),
+              ),
+            ),
+          ],
           SwitchListTile(
             title: const Text('离线暂存区'),
-            subtitle: const Text('先离线整理，再移入追番库'),
+            subtitle: const Text('先离线整理，再移入番剧总目录'),
             value: _draft.useStagingFolder,
             onChanged: (v) => _saveImmediate(
               override: _collectDraft().copyWith(useStagingFolder: v),
@@ -896,88 +928,297 @@ class _MagnetOfflineSettingsPageState
                 ),
               ),
             ),
-          SwitchListTile(
-            title: const Text('剧场版 / OVA 单独存放'),
-            value: _draft.separateOvaDir,
-            onChanged: (v) => _saveImmediate(
-              override: _collectDraft().copyWith(separateOvaDir: v),
-            ),
-          ),
-          if (_draft.separateOvaDir)
-            _pathPickerTile(
-              label: '剧场版 / OVA 根目录',
-              path: _draft.ovaRootPath,
-              hint: '/动画区/追番库/剧场版',
-              enabled: true,
-              onChanged: (picked) => _saveImmediate(
-                override: _collectDraft().copyWith(ovaRootPath: picked),
-              ),
-            ),
         ],
       ),
     ];
   }
 
-  Widget _build115LibrarySyncTile(BuildContext context, String targetPath) {
-    final normTarget = MagnetOfflineConfig.normalizeCloudPath(targetPath);
+  Widget _buildMainLibraryRootTile(
+    BuildContext context, {
+    required bool has115Cookie,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final normTarget = MagnetOfflineConfig.normalizeCloudPath(
+      _draft.native115TargetRootPath,
+    );
     final foldersAsync = ref.watch(foldersProvider);
     final folders = foldersAsync.asData?.value ?? const [];
     String? matchedFolderPath;
-    for (final f in folders) {
-      if (f.sourceType != 'cloud115') continue;
-      final fp = parseCloud115Uri(f.path).cloudPath;
-      if (fp.toLowerCase() == normTarget.toLowerCase() ||
-          normTarget.toLowerCase().startsWith('${fp.toLowerCase()}/')) {
-        matchedFolderPath = fp;
-        break;
+    if (has115Cookie) {
+      for (final f in folders) {
+        if (f.sourceType != 'cloud115') continue;
+        final fp = parseCloud115Uri(f.path).cloudPath;
+        if (fp.toLowerCase() == normTarget.toLowerCase() ||
+            normTarget.toLowerCase().startsWith('${fp.toLowerCase()}/')) {
+          matchedFolderPath = fp;
+          break;
+        }
       }
     }
-    final cs = Theme.of(context).colorScheme;
-    if (matchedFolderPath != null) {
-      return ListTile(
-        dense: true,
-        leading: Icon(Icons.check_circle_rounded, color: cs.primary, size: 20),
-        title: const Text('已添加到番剧库'),
-        subtitle: Text(matchedFolderPath),
-      );
-    }
-    return ListTile(
-      dense: true,
-      leading: Icon(Icons.link_off_rounded, color: cs.tertiary, size: 20),
-      title: const Text('尚未添加到番剧库'),
-      trailing: FilledButton.tonalIcon(
-        onPressed: normTarget == '/'
-            ? null
-            : () async {
-                try {
-                  await rust.addLibraryFolder(
-                    path: buildCloud115FolderUri(normTarget),
-                    sourceType: 'cloud115',
-                  );
-                  ref.invalidate(foldersProvider);
-                  unawaited(
-                    ref
-                        .read(scanCoordinatorProvider.notifier)
-                        .start(
-                          incremental: true,
-                          preferredCloudPath: normTarget,
+
+    final coveredByParent =
+        matchedFolderPath != null &&
+        matchedFolderPath.toLowerCase() != normTarget.toLowerCase();
+
+    void onTargetChanged(String picked) => _saveImmediate(
+      override: _collectDraft().copyWith(native115TargetRootPath: picked),
+    );
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ListTile(
+          leading: Icon(Icons.folder_outlined, color: cs.primary),
+          title: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text('番剧总目录'),
+              if (has115Cookie && matchedFolderPath != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer.withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.check_circle_rounded,
+                        size: 12,
+                        color: cs.onPrimaryContainer,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '已接入番剧库',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: cs.onPrimaryContainer,
+                          fontWeight: FontWeight.w600,
                         ),
-                  );
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('已将 $normTarget 添加到番剧库并开始扫描')),
-                  );
-                } catch (e) {
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('添加失败：$e')),
-                  );
-                }
-              },
-        icon: const Icon(Icons.add_rounded, size: 16),
-        label: const Text('一键添加并扫描'),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+          subtitle: Text(
+            coveredByParent
+                ? '$normTarget（由 $matchedFolderPath 覆盖扫描）'
+                : normTarget,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          onTap: () => _pickCloudDirectory(
+            title: '选择番剧总目录',
+            currentPath: normTarget.isEmpty ? '/' : normTarget,
+            onSelected: onTargetChanged,
+          ),
+          trailing: IconButton(
+            tooltip: '手动输入路径',
+            onPressed: () => _editPathManually(
+              title: '手动输入番剧总目录',
+              currentPath: _draft.native115TargetRootPath,
+              hint: '/动画区/追番库',
+              onSelected: onTargetChanged,
+            ),
+            icon: const Icon(Icons.edit_outlined, size: 18),
+          ),
+        ),
+        if (has115Cookie && matchedFolderPath == null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(56, 0, 16, 10),
+            child: Row(
+              children: [
+                Icon(Icons.link_off_rounded, color: cs.tertiary, size: 16),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '尚未添加到番剧库',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: normTarget == '/'
+                      ? null
+                      : () async {
+                          try {
+                            await rust.addLibraryFolder(
+                              path: buildCloud115FolderUri(normTarget),
+                              sourceType: 'cloud115',
+                            );
+                            ref.invalidate(foldersProvider);
+                            unawaited(
+                              ref
+                                  .read(scanCoordinatorProvider.notifier)
+                                  .start(
+                                    incremental: true,
+                                    preferredCloudPath: normTarget,
+                                  ),
+                            );
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text('已将 $normTarget 添加到番剧库并开始扫描'),
+                              ),
+                            );
+                          } catch (e) {
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('添加失败：$e')),
+                            );
+                          }
+                        },
+                  icon: const Icon(Icons.add_rounded, size: 16),
+                  label: const Text('一键添加并扫描'),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _categorySubDirTile({
+    required String label,
+    required String rawValue,
+    required String resolvedFullPath,
+    required String hint,
+    required ValueChanged<String> onChanged,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final cleanRaw = rawValue.trim();
+    final isUsingRoot = cleanRaw.isEmpty;
+    return ListTile(
+      contentPadding: const EdgeInsets.fromLTRB(40, 0, 16, 0),
+      leading: Icon(
+        Icons.subdirectory_arrow_right_rounded,
+        size: 18,
+        color: cs.onSurfaceVariant,
+      ),
+      title: Text(label),
+      subtitle: Text(
+        isUsingRoot ? '$resolvedFullPath（直接使用总目录）' : resolvedFullPath,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+      ),
+      onTap: () => _editCategorySubDir(
+        title: '设置$label',
+        currentValue: cleanRaw,
+        hint: hint,
+        onSelected: onChanged,
+      ),
+      trailing: IconButton(
+        tooltip: '编辑$label',
+        onPressed: () => _editCategorySubDir(
+          title: '设置$label',
+          currentValue: cleanRaw,
+          hint: hint,
+          onSelected: onChanged,
+        ),
+        icon: const Icon(Icons.edit_outlined, size: 18),
       ),
     );
+  }
+
+  Future<void> _editCategorySubDir({
+    required String title,
+    required String currentValue,
+    required String hint,
+    required ValueChanged<String> onSelected,
+  }) async {
+    final ctrl = TextEditingController(text: currentValue);
+    final normRoot = _draft.activeTargetRootPath;
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '可填写相对子目录名（如 TV版、剧场版），会自动拼在总目录 $normRoot 下；以 / 开头则视为独立绝对路径。',
+              style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: '子目录或绝对路径',
+                hintText: hint,
+                border: const OutlineInputBorder(),
+              ),
+              onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () async {
+              Navigator.of(ctx).pop();
+              await _pickCloudDirectory(
+                title: '从 115 选择目录',
+                currentPath: normRoot,
+                onSelected: (picked) {
+                  final normPicked = MagnetOfflineConfig.normalizeCloudPath(
+                    picked,
+                  );
+                  final rootPrefix = '${normRoot.toLowerCase()}/';
+                  if (normPicked.toLowerCase() == normRoot.toLowerCase()) {
+                    onSelected('');
+                  } else if (normPicked.toLowerCase().startsWith(rootPrefix)) {
+                    onSelected(normPicked.substring(rootPrefix.length));
+                  } else {
+                    onSelected(normPicked);
+                  }
+                },
+              );
+            },
+            icon: const Icon(Icons.folder_open_outlined, size: 16),
+            label: const Text('从 115 选择'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (result == null || !mounted) return;
+    final trimmed = result.trim();
+    if (trimmed.isEmpty) {
+      onSelected('');
+    } else if (trimmed.startsWith('/')) {
+      onSelected(MagnetOfflineConfig.normalizeCloudPath(trimmed));
+    } else {
+      onSelected(
+        trimmed
+            .replaceAll('\\', '/')
+            .replaceAll(RegExp(r'^/+|/+$'), '')
+            .replaceAll(RegExp(r'/+'), '/'),
+      );
+    }
   }
 
   List<Widget> _buildOrganizeAndNamingWidgets(BuildContext context) {
@@ -1149,7 +1390,20 @@ class _MagnetOfflineSettingsPageState
               override: _collectDraft().copyWith(enableAutoRename: v),
             ),
           ),
-          if (_draft.enableAutoRename)
+          if (_draft.enableAutoRename) ...[
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              title: const Text('未知字幕组显示为「未知字幕组」'),
+              subtitle: Text(
+                _draft.showUnknownSubgroup
+                    ? '种子无字幕组标签时填入 [未知字幕组]'
+                    : '种子无字幕组标签时不显示字幕组占位',
+              ),
+              value: _draft.showUnknownSubgroup,
+              onChanged: (v) => _saveImmediate(
+                override: _collectDraft().copyWith(showUnknownSubgroup: v),
+              ),
+            ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
               child: Column(
@@ -1280,6 +1534,7 @@ class _MagnetOfflineSettingsPageState
                 ],
               ),
             ),
+          ],
         ],
       ),
       SettingsGroupCard(

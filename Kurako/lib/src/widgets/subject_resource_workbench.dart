@@ -937,7 +937,10 @@ class _MagnetSearchDialogState extends State<_MagnetSearchDialog> {
     final selected = _selectedItems;
     final mediaKind = _effectiveMediaKind;
     final isMovieLike = mediaKind == OfflineMediaKind.movie;
-    final sampleSubgroup = selected.firstOrNull?.subgroup ?? 'LoliHouse';
+    final rawSampleSubgroup = selected.isNotEmpty
+        ? selected.first.subgroup
+        : 'LoliHouse';
+    final sampleSubgroup = cfg.resolveEffectiveSubgroup(rawSampleSubgroup);
     final sampleResolution = selected.firstOrNull?.resolution ?? '1080p';
     final airMeta = parseAirDateMeta(widget.airDate);
     final targetDir = _organizer.computeTargetFolder(
