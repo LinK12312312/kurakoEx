@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -518,6 +519,62 @@ void main() {
       );
       expect(resp.headers.value(HttpHeaders.cacheControlHeader), 'no-store');
       await resp.drain<void>();
+    });
+
+    test('Native115StreamProxy downloadProxyToTempFile downloads subtitle bytes and rejects non-proxy URLs', () async {
+      const sampleSub = '[Script Info]\nTitle: Kurako Test\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,你好\n';
+      final expectedBytes = utf8.encode(sampleSub);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      unawaited(
+        server.forEach((req) async {
+          req.response.contentLength = expectedBytes.length;
+          req.response.add(expectedBytes);
+          await req.response.close();
+        }),
+      );
+
+      final proxy = Native115StreamProxy.instance;
+      proxy.debugLinkResolver = (pc, {required forceRefresh}) async =>
+          Native115DownloadLink(
+            url: 'http://127.0.0.1:${server.port}/sub.ass',
+            cookie: 'UID=1_R2_1; CID=2; SEID=3',
+            userAgent: kNative115UserAgent,
+            fileName: 'ep01.sc.ass',
+            fileSize: expectedBytes.length,
+            fetchedAt: DateTime.now(),
+          );
+      addTearDown(() => proxy.debugLinkResolver = null);
+
+      final proxyUrl = await proxy.registerPlayable(
+        pickCode: 'pc_sub',
+        fileName: 'ep01.sc.ass',
+        cookie: 'UID=1_R2_1; CID=2; SEID=3',
+        prewarm: false,
+      );
+      addTearDown(() => proxy.unregisterPlayable(proxyUrl));
+
+      final tempDir = await Directory.systemTemp.createTemp('kurako_sub_proxy_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+
+      final localPath = await proxy.downloadProxyToTempFile(
+        proxyUrl,
+        cacheDir: tempDir,
+        fileName: 'ep01:sc?.ass',
+      );
+      final actualBytes = await File(localPath).readAsBytes();
+      expect(actualBytes, expectedBytes);
+
+      await expectLater(
+        proxy.downloadProxyToTempFile(
+          'https://example.com/not-a-proxy.ass',
+          cacheDir: tempDir,
+          fileName: 'bad.ass',
+        ),
+        throwsA(isA<StateError>()),
+      );
     });
   });
 }

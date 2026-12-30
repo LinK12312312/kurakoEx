@@ -891,6 +891,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           sub.fileName,
         );
         sourceUri = materializedContent;
+      } else if (Native115StreamProxy.instance.isProxyUrl(sourceUri)) {
+        materializedContent = await Native115StreamProxy.instance
+            .downloadProxyToTempFile(
+              sourceUri,
+              cacheDir: cache,
+              fileName: sub.fileName,
+            );
+        sourceUri = materializedContent;
       }
       prepared = await rust.prepareSubtitle(
         sourceUri: sourceUri,

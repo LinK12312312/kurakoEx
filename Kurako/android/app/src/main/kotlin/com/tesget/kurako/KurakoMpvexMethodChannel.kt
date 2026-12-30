@@ -15,6 +15,7 @@ import app.marlboroadvance.mpvex.kurako.KurakoMpvexBridge
 import app.marlboroadvance.mpvex.kurako.KurakoResolvedEpisode
 import app.marlboroadvance.mpvex.kurako.KurakoSession
 import app.marlboroadvance.mpvex.kurako.KurakoSessionCallbacks
+import app.marlboroadvance.mpvex.kurako.KurakoSubtitleBundle
 import app.marlboroadvance.mpvex.kurako.KurakoSubtitleItem
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -56,6 +57,62 @@ object KurakoMpvexMethodChannel {
                                     val resolved = map?.let(::parseResolvedEpisode)
                                     if (continuation.isActive) {
                                         continuation.resume(resolved)
+                                    }
+                                }
+
+                                override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                                    if (continuation.isActive) {
+                                        continuation.resume(null)
+                                    }
+                                }
+
+                                override fun notImplemented() {
+                                    if (continuation.isActive) {
+                                        continuation.resume(null)
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                override suspend fun loadEpisodeSubtitles(
+                    sessionId: String,
+                    index: Int,
+                    episodeId: Long,
+                ): KurakoSubtitleBundle? = suspendCancellableCoroutine { continuation ->
+                    mainHandler.post {
+                        channel.invokeMethod(
+                            "loadEpisodeSubtitles",
+                            mapOf(
+                                "sessionId" to sessionId,
+                                "index" to index,
+                                "episodeId" to episodeId,
+                            ),
+                            object : MethodChannel.Result {
+                                override fun success(result: Any?) {
+                                    @Suppress("UNCHECKED_CAST")
+                                    val map = result as? Map<String, Any?>
+                                    val bundle = map?.let { m ->
+                                        val subs = (m["subtitles"] as? List<*>)?.mapNotNull { item ->
+                                            val entry = item as? Map<*, *> ?: return@mapNotNull null
+                                            val path = entry["path"] as? String ?: return@mapNotNull null
+                                            val title = entry["title"] as? String ?: File(path).name
+                                            KurakoSubtitleItem(path = path, title = title)
+                                        }.orEmpty()
+                                        val dirSubs = (m["directorySubtitles"] as? List<*>)?.mapNotNull { item ->
+                                            val entry = item as? Map<*, *> ?: return@mapNotNull null
+                                            val uri = entry["uri"] as? String ?: return@mapNotNull null
+                                            val fileName = entry["fileName"] as? String ?: return@mapNotNull null
+                                            KurakoDirectorySubtitle(uri = uri, fileName = fileName)
+                                        }.orEmpty()
+                                        KurakoSubtitleBundle(
+                                            subtitles = subs,
+                                            directorySubtitles = dirSubs,
+                                        )
+                                    }
+                                    if (continuation.isActive) {
+                                        continuation.resume(bundle)
                                     }
                                 }
 
@@ -417,6 +474,7 @@ object KurakoMpvexMethodChannel {
             subtitles = subs,
             directorySubtitles = dirSubs,
             httpHeaders = httpHeaders,
+            deferredSubtitles = map["deferredSubtitles"] as? Boolean ?: false,
         )
     }
 

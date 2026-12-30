@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 
 import 'native_115_client.dart';
 
@@ -147,6 +148,66 @@ class Native115StreamProxy {
     final uri = Uri.tryParse(proxyUrl);
     if (uri == null || uri.pathSegments.isEmpty) return;
     _entries.remove(uri.pathSegments.first);
+  }
+
+  /// Downloads a registered loopback proxy URL (e.g. a 115 sidecar subtitle)
+  /// to a local temporary file inside [cacheDir] so downstream tools such as
+  /// `rust.prepareSubtitle` can read it from disk without routing `http://`
+  /// through the WebDAV backend.
+  Future<String> downloadProxyToTempFile(
+    String proxyUrl, {
+    required Directory cacheDir,
+    required String fileName,
+    int maxBytes = 64 * 1024 * 1024,
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    if (!isProxyUrl(proxyUrl)) {
+      throw StateError('不是有效的 115 本地代理地址：$proxyUrl');
+    }
+    await cacheDir.create(recursive: true);
+    final safeName = fileName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final destFile = File(
+      p.join(
+        cacheDir.path,
+        'c115_sub_${DateTime.now().microsecondsSinceEpoch}_$safeName',
+      ),
+    );
+    final client = HttpClient()..connectionTimeout = timeout;
+    IOSink? sink;
+    try {
+      final uri = Uri.parse(proxyUrl);
+      final req = await client.getUrl(uri).timeout(timeout);
+      final resp = await req.close().timeout(timeout);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        await resp.drain<void>();
+        throw HttpException('HTTP ${resp.statusCode}', uri: uri);
+      }
+      sink = destFile.openWrite();
+      var total = 0;
+      await for (final chunk in resp.timeout(timeout)) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          throw StateError('字幕文件超过安全大小上限');
+        }
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      return destFile.path;
+    } catch (_) {
+      if (sink != null) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      try {
+        if (await destFile.exists()) await destFile.delete();
+      } catch (_) {}
+      rethrow;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   @visibleForTesting

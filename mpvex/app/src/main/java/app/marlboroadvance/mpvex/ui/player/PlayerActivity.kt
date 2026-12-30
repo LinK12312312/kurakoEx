@@ -234,6 +234,7 @@ class PlayerActivity :
   // ==================== Kurako Integration Session ====================
   internal var kurakoSession: KurakoSession? = null
   private var kurakoHeartbeatJob: kotlinx.coroutines.Job? = null
+  private var kurakoDeferredSubJob: kotlinx.coroutines.Job? = null
   private var kurakoSessionClosedSent = false
   private var isKurakoSwitching = false
 
@@ -633,6 +634,7 @@ class PlayerActivity :
       releaseMediaSession()
       if (isUserFinishing || isFinishing) {
         kurakoHeartbeatJob?.cancel()
+        kurakoDeferredSubJob?.cancel()
         flushKurakoProgressAndClose()
       }
     }.onFailure { e ->
@@ -1877,59 +1879,34 @@ class PlayerActivity :
 
         // Load sidecar external subtitles staged by Kurako sequentially so track selection never races
         if (currentEp.subtitles.isNotEmpty()) {
-          val managedUris = currentEp.subtitles.map { Uri.fromFile(File(it.path)).toString() }.toSet()
-          if (viewModel.externalSubtitles.any { it in managedUris }) {
-            viewModel.clearExternalSubtitles()
-          }
-          var firstExternalSubId: Int? = null
-          currentEp.subtitles.forEachIndexed { idx, sub ->
-            val subFile = File(sub.path)
-            if (subFile.exists()) {
-              val addedId = viewModel.addSubtitleNow(
-                Uri.fromFile(subFile),
-                select = (idx == 0),
-                silent = true,
-                title = sub.title,
+          applyKurakoExternalSubtitles(currentEp.subtitles, savedState?.sid)
+        } else if (currentEp.deferredSubtitles) {
+          val expectedSessionId = activeKurako.sessionId
+          val expectedEpisodeIndex = activeKurako.currentIndex
+          val expectedEpisodeId = currentEp.episodeId
+          val savedSid = savedState?.sid
+          kurakoDeferredSubJob?.cancel()
+          kurakoDeferredSubJob = lifecycleScope.launch(Dispatchers.IO) {
+            val bundle = runCatching {
+              KurakoSessionManager.callbacks?.loadEpisodeSubtitles(
+                sessionId = expectedSessionId,
+                index = expectedEpisodeIndex,
+                episodeId = expectedEpisodeId,
               )
-              if (firstExternalSubId == null && addedId != null) {
-                firstExternalSubId = addedId
-              }
+            }.getOrNull() ?: return@launch
+            if (
+              !mpvInitialized ||
+              player.isExiting ||
+              isFinishing ||
+              activeKurako.sessionId != expectedSessionId ||
+              activeKurako.currentEpisode.episodeId != expectedEpisodeId
+            ) {
+              return@launch
             }
-          }
-
-          if (firstExternalSubId == null) {
-            kotlinx.coroutines.delay(50)
-          }
-
-          val trackCount = MPVLib.getPropertyInt("track-list/count") ?: 0
-          val availableSubIds = linkedSetOf<Int>()
-          var fallbackExternalId: Int? = null
-          for (i in 0 until trackCount) {
-            if (MPVLib.getPropertyString("track-list/$i/type") == "sub") {
-              val id = MPVLib.getPropertyInt("track-list/$i/id") ?: continue
-              availableSubIds.add(id)
-              if (fallbackExternalId == null &&
-                MPVLib.getPropertyBoolean("track-list/$i/external") == true
-              ) {
-                fallbackExternalId = id
-              }
+            activeKurako.updateCurrentEpisodeSubtitles(expectedEpisodeId, bundle)
+            if (bundle.subtitles.isNotEmpty()) {
+              applyKurakoExternalSubtitles(bundle.subtitles, savedSid)
             }
-          }
-
-          val targetSid =
-            if (savedState != null && savedState.sid > 0 && availableSubIds.contains(savedState.sid)) {
-              savedState.sid
-            } else {
-              firstExternalSubId ?: fallbackExternalId
-            }
-
-          if (targetSid != null && targetSid > 0) {
-            MPVLib.setPropertyInt("sid", targetSid)
-            MPVLib.setPropertyBoolean("sub-visibility", true)
-            Log.d(
-              TAG,
-              "Kurako auto-selected subtitle track sid=$targetSid (externalCount=${currentEp.subtitles.size})",
-            )
           }
         }
       }
@@ -4025,6 +4002,66 @@ class PlayerActivity :
       stop = true,
     )
     KurakoSessionManager.endSession(activeKurako.sessionId)
+  }
+
+  private suspend fun applyKurakoExternalSubtitles(
+    subtitles: List<app.marlboroadvance.mpvex.kurako.KurakoSubtitleItem>,
+    savedSid: Int?,
+  ) {
+    val managedUris = subtitles.map { Uri.fromFile(File(it.path)).toString() }.toSet()
+    if (viewModel.externalSubtitles.any { it in managedUris }) {
+      viewModel.clearExternalSubtitles()
+    }
+    var firstExternalSubId: Int? = null
+    subtitles.forEachIndexed { idx, sub ->
+      val subFile = File(sub.path)
+      if (subFile.exists()) {
+        val addedId = viewModel.addSubtitleNow(
+          Uri.fromFile(subFile),
+          select = (idx == 0),
+          silent = true,
+          title = sub.title,
+        )
+        if (firstExternalSubId == null && addedId != null) {
+          firstExternalSubId = addedId
+        }
+      }
+    }
+
+    if (firstExternalSubId == null) {
+      kotlinx.coroutines.delay(50)
+    }
+
+    val trackCount = MPVLib.getPropertyInt("track-list/count") ?: 0
+    val availableSubIds = linkedSetOf<Int>()
+    var fallbackExternalId: Int? = null
+    for (i in 0 until trackCount) {
+      if (MPVLib.getPropertyString("track-list/$i/type") == "sub") {
+        val id = MPVLib.getPropertyInt("track-list/$i/id") ?: continue
+        availableSubIds.add(id)
+        if (fallbackExternalId == null &&
+          MPVLib.getPropertyBoolean("track-list/$i/external") == true
+        ) {
+          fallbackExternalId = id
+        }
+      }
+    }
+
+    val targetSid =
+      if (savedSid != null && savedSid > 0 && availableSubIds.contains(savedSid)) {
+        savedSid
+      } else {
+        firstExternalSubId ?: fallbackExternalId
+      }
+
+    if (targetSid != null && targetSid > 0) {
+      MPVLib.setPropertyInt("sid", targetSid)
+      MPVLib.setPropertyBoolean("sub-visibility", true)
+      Log.d(
+        TAG,
+        "Kurako auto-selected subtitle track sid=$targetSid (externalCount=${subtitles.size})",
+      )
+    }
   }
 
   private fun switchKurakoEpisode(targetIndex: Int) {

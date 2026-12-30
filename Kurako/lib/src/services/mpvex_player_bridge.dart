@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -180,6 +181,40 @@ class MpvexPlayerBridge {
         _selectWatchTarget(ep, resolved['mediaKey'] as String);
         return resolved;
 
+      case 'loadEpisodeSubtitles':
+        if (sessionId == null || sessionId != _activeSessionId) return null;
+        final index = (args['index'] as num?)?.toInt() ?? -1;
+        final episodeId = (args['episodeId'] as num?)?.toInt() ?? 0;
+        Episode? ep;
+        if (index >= 0 && index < _episodes.length) {
+          ep = _episodes[index];
+        } else if (episodeId > 0) {
+          for (final candidate in _episodes) {
+            if (candidate.id.toInt() == episodeId) {
+              ep = candidate;
+              break;
+            }
+          }
+        }
+        if (ep == null) return null;
+        final dirListing = await _listAllSameDirSubtitles(ep);
+        final config = await SubtitleMatchConfig.load();
+        final autoMatched = SubtitleMatcher.match(
+          videoFileName: ep.fileName,
+          allDirSubtitles: dirListing.subtitles,
+          config: config,
+          videoCountInDir: dirListing.videoCount,
+        );
+        final stagedSubtitles = await _stageMatchedSubtitles(autoMatched);
+        if (sessionId != _activeSessionId) return null;
+        return {
+          'subtitles': stagedSubtitles,
+          'directorySubtitles': [
+            for (final sub in dirListing.subtitles)
+              {'uri': sub.uri, 'fileName': sub.fileName},
+          ],
+        };
+
       case 'stageSubtitle':
         if (sessionId == null || sessionId != _activeSessionId) return null;
         final subUri = args['uri'] as String? ?? '';
@@ -274,15 +309,27 @@ class MpvexPlayerBridge {
 
   Future<Map<String, dynamic>> _resolveEpisode(Episode ep) async {
     final playable = await _resolvePlayable(ep);
-    final dirListing = await _listAllSameDirSubtitles(ep);
-    final config = await SubtitleMatchConfig.load();
-    final autoMatched = SubtitleMatcher.match(
-      videoFileName: ep.fileName,
-      allDirSubtitles: dirListing.subtitles,
-      config: config,
-      videoCountInDir: dirListing.videoCount,
-    );
-    final stagedSubtitles = await _stageMatchedSubtitles(autoMatched);
+    final deferSubtitles =
+        ep.sourceType == 'cloud115' ||
+        ep.sourceType == 'webdav' ||
+        ep.sourceType == 'smb';
+    var stagedSubtitles = const <Map<String, String>>[];
+    var dirSubsPayload = const <Map<String, String>>[];
+    if (!deferSubtitles) {
+      final dirListing = await _listAllSameDirSubtitles(ep);
+      final config = await SubtitleMatchConfig.load();
+      final autoMatched = SubtitleMatcher.match(
+        videoFileName: ep.fileName,
+        allDirSubtitles: dirListing.subtitles,
+        config: config,
+        videoCountInDir: dirListing.videoCount,
+      );
+      stagedSubtitles = await _stageMatchedSubtitles(autoMatched);
+      dirSubsPayload = [
+        for (final sub in dirListing.subtitles)
+          {'uri': sub.uri, 'fileName': sub.fileName},
+      ];
+    }
     final epNo = ep.episodeNo?.toInt() ?? 0;
     final mediaKey = sha256
         .convert(
@@ -307,10 +354,8 @@ class MpvexPlayerBridge {
       'httpHeaders': playable.httpHeaders,
       'resumePositionMs': _autoResume ? ep.lastPositionMs.toInt() : 0,
       'subtitles': stagedSubtitles,
-      'directorySubtitles': [
-        for (final sub in dirListing.subtitles)
-          {'uri': sub.uri, 'fileName': sub.fileName},
-      ],
+      'directorySubtitles': dirSubsPayload,
+      'deferredSubtitles': deferSubtitles,
     };
   }
 
@@ -629,6 +674,14 @@ class MpvexPlayerBridge {
           fileName,
         );
         effectiveUri = copiedContentPath;
+      } else if (Native115StreamProxy.instance.isProxyUrl(effectiveUri)) {
+        copiedContentPath = await Native115StreamProxy.instance
+            .downloadProxyToTempFile(
+              effectiveUri,
+              cacheDir: cacheDir,
+              fileName: fileName,
+            );
+        effectiveUri = copiedContentPath;
       }
       prepared = await rust.prepareSubtitle(
         sourceUri: effectiveUri,
@@ -641,7 +694,8 @@ class MpvexPlayerBridge {
         cacheDir,
         0,
       );
-    } catch (_) {
+    } catch (e) {
+      debugPrint('stageSingleSubtitle failed ($fileName): $e');
       return null;
     } finally {
       final proxyUrl = prepared?.proxyUrl;

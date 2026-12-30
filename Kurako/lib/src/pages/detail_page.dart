@@ -22,7 +22,6 @@ import '../services/scan_coordinator.dart';
 import '../services/bangumi_discovery_service.dart';
 import '../services/bangumi_mirror.dart';
 import '../services/magnet_offline_settings.dart';
-import '../services/media_source.dart';
 import '../widgets/cover_header.dart';
 import '../widgets/match_correction_dialog.dart';
 import '../widgets/mikan_icon.dart';
@@ -68,7 +67,6 @@ class _DetailPageState extends ConsumerState<DetailPage>
   final _scrollController = ScrollController();
   Anime? _animeSnapshot;
   bool _didConsumeNewFiles = false;
-  bool _didWarmCloud115Subs = false;
   final _targetKey = GlobalKey();
   bool _targetHandled = false;
   bool _targetHighlight = true;
@@ -205,7 +203,6 @@ class _DetailPageState extends ConsumerState<DetailPage>
         oldWidget.initialAnime != widget.initialAnime) {
       _animeSnapshot = widget.initialAnime;
       _didConsumeNewFiles = false;
-      _didWarmCloud115Subs = false;
     }
   }
 
@@ -306,17 +303,6 @@ class _DetailPageState extends ConsumerState<DetailPage>
                 _consumeNewFilesAfterFirstFrame(episodes);
                 _backfillTitlesAfterFirstFrame(anime, episodes);
                 _locateTarget(episodes);
-                if (!_didWarmCloud115Subs && episodes.isNotEmpty) {
-                  _didWarmCloud115Subs = true;
-                  for (final ep in episodes) {
-                    if (ep.sourceType == 'cloud115') {
-                      unawaited(
-                        Cloud115MediaSource.warmDirSubtitlesIfUncached(ep),
-                      );
-                      break;
-                    }
-                  }
-                }
                 return _EpisodeList(
                   targetEpisodeId: widget.initialEpisodeId,
                   targetKey: _targetKey,

@@ -26,6 +26,11 @@ data class KurakoDirectorySubtitle(
   val fileName: String,
 )
 
+data class KurakoSubtitleBundle(
+  val subtitles: List<KurakoSubtitleItem>,
+  val directorySubtitles: List<KurakoDirectorySubtitle>,
+)
+
 data class KurakoResolvedEpisode(
   val episodeId: Long,
   val episodeNo: Double,
@@ -39,10 +44,17 @@ data class KurakoResolvedEpisode(
   val subtitles: List<KurakoSubtitleItem>,
   val directorySubtitles: List<KurakoDirectorySubtitle> = emptyList(),
   val httpHeaders: Map<String, String> = emptyMap(),
+  val deferredSubtitles: Boolean = false,
 )
 
 interface KurakoSessionCallbacks {
   suspend fun resolveEpisode(sessionId: String, index: Int, episodeId: Long): KurakoResolvedEpisode?
+
+  suspend fun loadEpisodeSubtitles(
+    sessionId: String,
+    index: Int,
+    episodeId: Long,
+  ): KurakoSubtitleBundle? = null
 
   suspend fun stageSubtitle(sessionId: String, uri: String, fileName: String): KurakoSubtitleItem?
 
@@ -97,8 +109,28 @@ class KurakoSession(
       _currentIndex.value = value
     }
 
+  private val _directorySubtitlesFlow = MutableStateFlow(initialResolved.directorySubtitles)
+  val directorySubtitlesFlow: StateFlow<List<KurakoDirectorySubtitle>> = _directorySubtitlesFlow.asStateFlow()
+
   @Volatile
-  var currentEpisode: KurakoResolvedEpisode = initialResolved
+  private var _currentEpisode: KurakoResolvedEpisode = initialResolved
+
+  var currentEpisode: KurakoResolvedEpisode
+    get() = _currentEpisode
+    set(value) {
+      _currentEpisode = value
+      _directorySubtitlesFlow.value = value.directorySubtitles
+    }
+
+  fun updateCurrentEpisodeSubtitles(episodeId: Long, bundle: KurakoSubtitleBundle) {
+    val cur = _currentEpisode
+    if (cur.episodeId != episodeId) return
+    currentEpisode = cur.copy(
+      subtitles = bundle.subtitles,
+      directorySubtitles = bundle.directorySubtitles,
+      deferredSubtitles = false,
+    )
+  }
 
   @Volatile
   var lastReportedPositionMs: Long = initialResolved.resumePositionMs

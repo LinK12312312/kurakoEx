@@ -123,7 +123,11 @@ fun PlayerSheets(
       val context = LocalContext.current
       val coroutineScope = rememberCoroutineScope()
       val kurakoSession = KurakoSessionManager.activeSession
-      val dirSubtitles = kurakoSession?.currentEpisode?.directorySubtitles.orEmpty()
+      val dirSubtitles = if (kurakoSession != null) {
+        kurakoSession.directorySubtitlesFlow.composeCollectAsState().value
+      } else {
+        emptyList()
+      }
 
       var showFilePicker by remember { mutableStateOf(false) }
       var showRemoteSubPicker by remember { mutableStateOf(false) }

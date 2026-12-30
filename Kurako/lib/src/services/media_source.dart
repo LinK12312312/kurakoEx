@@ -686,6 +686,7 @@ class Cloud115MediaSource extends MediaSource {
   }
 
   static const Duration _subtitleCacheTtl = Duration(hours: 24);
+  static const Duration _emptySubtitleCacheTtl = Duration(minutes: 2);
   static const Set<String> _kSubtitleExts = {
     'ass',
     'ssa',
@@ -722,14 +723,15 @@ class Cloud115MediaSource extends MediaSource {
       final norm = MagnetOfflineConfig.normalizeCloudPath(dirPath);
       final raw = dirs[norm];
       if (raw is! Map) return null;
+      final rawSubs = raw['subtitles'] as List? ?? const [];
       final savedMs = (raw['saved_at'] as num?)?.toInt() ?? 0;
+      final ttl = rawSubs.isEmpty ? _emptySubtitleCacheTtl : _subtitleCacheTtl;
       if (savedMs <= 0 ||
           DateTime.now().millisecondsSinceEpoch - savedMs >
-              _subtitleCacheTtl.inMilliseconds) {
+              ttl.inMilliseconds) {
         return null;
       }
       final videoCount = (raw['video_count'] as num?)?.toInt() ?? 0;
-      final rawSubs = raw['subtitles'] as List? ?? const [];
       final subs = <({String name, String pickCode})>[];
       for (final s in rawSubs) {
         if (s is! Map) continue;
